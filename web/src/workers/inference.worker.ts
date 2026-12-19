@@ -1,0 +1,251 @@
+/// <reference lib="webworker" />
+
+import {
+  AutoModelForCausalLM,
+  AutoTokenizer,
+  TextStreamer,
+  env,
+} from "@huggingface/transformers";
+import { readModelFileFromOpfs } from "../lib/opfs";
+import type { ChatMessage, XManifest } from "../lib/types";
+
+declare const self: DedicatedWorkerGlobalScope;
+
+// Preserve original fetch only for non-HF local assets (e.g. ORT wasm binaries if loaded locally)
+const originalFetch = self.fetch.bind(self);
+
+let activeManifest: XManifest | null = null;
+let activeManifestKey: string | null = null;
+let tokenizer: Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>> | null = null;
+let model: Awaited<ReturnType<typeof AutoModelForCausalLM.from_pretrained>> | null = null;
+let activeDevice: "webgpu" | "wasm" = "webgpu";
+let opfsFilesServed = 0;
+
+/**
+ * Intercept all fetch calls inside the inference worker.
+ * Any Hugging Face model file request is served 100% from OPFS — zero network
+ * requests ever reach huggingface.co at runtime.
+ */
+self.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const urlStr =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.href
+      : input.url;
+
+  if (activeManifest && activeManifestKey) {
+    const modelId = activeManifest.model_id;
+    // Match https://huggingface.co/<model_id>/resolve/main/<relPath> or /models/<model_id>/<relPath>
+    const hfPrefix = `/${modelId}/resolve/main/`;
+    const idx = urlStr.indexOf(hfPrefix);
+    if (idx !== -1) {
+      const relPath = decodeURIComponent(
+        urlStr.slice(idx + hfPrefix.length).split("?")[0]
+      );
+      const blob = await readModelFileFromOpfs(
+        activeManifestKey,
+        activeManifest,
+        relPath
+      );
+      if (!blob) {
+        return new Response(`File not found in OPFS: ${relPath}`, {
+          status: 404,
+          statusText: "Not Found",
+        });
+      }
+      opfsFilesServed++;
+      const contentType = relPath.endsWith(".json")
+        ? "application/json"
+        : "application/octet-stream";
+      return new Response(blob, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Content-Length": String(blob.size),
+          "X-Served-From": "OPFS",
+        },
+      });
+    }
+
+    // Hard block any other huggingface.co requests to guarantee offline OPFS-only execution
+    if (urlStr.includes("huggingface.co")) {
+      return new Response("Blocked remote Hugging Face request (OPFS-only mode)", {
+        status: 404,
+      });
+    }
+  }
+
+  return originalFetch(input, init);
+};
+
+async function detectWebGpu(): Promise<{ supported: boolean; reason?: string }> {
+  const nav = self.navigator as Navigator & {
+    gpu?: { requestAdapter: () => Promise<unknown | null> };
+  };
+  if (!nav.gpu) {
+    return {
+      supported: false,
+      reason: "WebGPU (navigator.gpu) is not supported in this browser.",
+    };
+  }
+  try {
+    const adapter = await nav.gpu.requestAdapter();
+    if (!adapter) {
+      return {
+        supported: false,
+        reason: "No compatible WebGPU adapter was found.",
+      };
+    }
+    return { supported: true };
+  } catch (err) {
+    return {
+      supported: false,
+      reason: `Failed to initialize WebGPU: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
+  activeManifest = manifest;
+  activeManifestKey = manifestKey;
+  opfsFilesServed = 0;
+
+  env.allowLocalModels = false;
+  env.allowRemoteModels = true;
+  env.useBrowserCache = false;
+
+  self.postMessage({
+    type: "status",
+    stage: "loading",
+    message: "Loading tokenizer from OPFS...",
+  });
+
+  tokenizer = await AutoTokenizer.from_pretrained(manifest.model_id);
+
+  const gpuCheck = await detectWebGpu();
+  let warning: string | undefined;
+
+  if (gpuCheck.supported) {
+    activeDevice = "webgpu";
+    try {
+      self.postMessage({
+        type: "status",
+        stage: "loading",
+        message: `Loading ${manifest.model_id} (${manifest.dtype}) onto WebGPU from OPFS...`,
+      });
+      model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
+        device: "webgpu",
+        dtype: manifest.dtype as "q4f16" | "q4",
+      });
+    } catch (err) {
+      warning = `WebGPU initialization failed (${
+        err instanceof Error ? err.message : String(err)
+      }). Falling back to WASM...`;
+      activeDevice = "wasm";
+    }
+  } else {
+    warning = `${gpuCheck.reason} Falling back to WASM (CPU) runtime.`;
+    activeDevice = "wasm";
+  }
+
+  if (!model && activeDevice === "wasm") {
+    self.postMessage({
+      type: "warning",
+      message: warning || "Falling back to WASM runtime...",
+    });
+    model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
+      device: "wasm",
+      dtype: manifest.dtype as "q4f16" | "q4",
+    });
+  }
+
+  self.postMessage({
+    type: "ready",
+    device: activeDevice,
+    warning,
+    opfsFilesServed,
+    modelId: manifest.model_id,
+    dtype: manifest.dtype,
+  });
+}
+
+async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
+  if (!tokenizer || !model) {
+    throw new Error("Model is not loaded yet.");
+  }
+
+  const promptMessages: ChatMessage[] = [
+    {
+      role: "system",
+      content:
+        "You are VideoShardsLLM, a helpful local AI assistant running directly in the user's browser from weights streamed out of X videos. Keep answers clear, friendly, and concise.",
+    },
+    ...messages,
+  ];
+
+  // Apply chat template (disable Qwen3 verbose thinking if supported, or handle gracefully)
+  const inputs = tokenizer.apply_chat_template(promptMessages, {
+    add_generation_prompt: true,
+    return_dict: true,
+    enable_thinking: false,
+  } as Record<string, unknown>);
+
+  let tokenCount = 0;
+  let firstTokenTime = 0;
+  const genStart = performance.now();
+
+  const streamer = new TextStreamer(tokenizer, {
+    skip_prompt: true,
+    skip_special_tokens: true,
+    callback_function: (chunk: string) => {
+      const now = performance.now();
+      if (tokenCount === 0) {
+        firstTokenTime = now;
+      }
+      tokenCount++;
+      const elapsedSec = Math.max(0.001, (now - (firstTokenTime || genStart)) / 1000);
+      const tps = tokenCount > 1 ? Math.round((tokenCount / elapsedSec) * 10) / 10 : 0;
+      self.postMessage({
+        type: "token",
+        chunk,
+        tokensPerSec: tps,
+        tokenCount,
+      });
+    },
+  });
+
+  await model.generate({
+    ...(inputs as Record<string, unknown>),
+    max_new_tokens: maxNewTokens,
+    do_sample: true,
+    temperature: 0.6,
+    top_p: 0.9,
+    streamer,
+  } as Parameters<typeof model.generate>[0]);
+
+  const totalSec = Math.max(0.001, (performance.now() - (firstTokenTime || genStart)) / 1000);
+  const finalTps = Math.round((tokenCount / totalSec) * 10) / 10;
+
+  self.postMessage({
+    type: "done",
+    tokensPerSec: finalTps,
+    tokenCount,
+  });
+}
+
+self.onmessage = async (event: MessageEvent) => {
+  const data = event.data;
+  try {
+    if (data.type === "load") {
+      await loadModelFromOpfs(data.manifest, data.manifestKey);
+    } else if (data.type === "generate") {
+      await generateReply(data.messages, data.maxNewTokens ?? 256);
+    }
+  } catch (err) {
+    self.postMessage({
+      type: "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+};

@@ -1,0 +1,159 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --canvas: #faf8f4;
+  --surface: #ffffff;
+  --ink: #12141a;
+  --muted: #5a5f6d;
+  --coral: #ff5a36;
+  --cobalt: #2563eb;
+  --mint: #059669;
+  --violet: #7c3aed;
+  --amber: #f59e0b;
+  --border: #e6e1d8;
+}
+
+html,
+body {
+  background-color: var(--canvas);
+  color: var(--ink);
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans), -apple-system, BlinkMacSystemFont, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-serif-display {
+  font-family: var(--font-serif), Georgia, serif;
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Subtle warm sunlit studio dot grid */
+.studio-dots {
+  background-image: radial-gradient(rgba(18, 20, 26, 0.08) 1px, transparent 0);
+  background-size: 24px 24px;
+}
+
+/* Kinetic animations */
+@keyframes scan-vertical {
+  0%,
+  100% {
+    transform: translateY(0%);
+  }
+  50% {
+    transform: translateY(100%);
+  }
+}
+
+@keyframes scan-horizontal {
+  0% {
+    transform: translateX(-10%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(110%);
+    opacity: 0;
+  }
+}
+
+@keyframes film-marquee {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+@keyframes orbit-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orbit-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes pulse-node {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
+.animate-scan-v {
+  animation: scan-vertical 3.6s ease-in-out infinite;
+}
+
+.animate-scan-h {
+  animation: scan-horizontal 4.2s ease-in-out infinite;
+}
+
+.animate-film-marquee {
+  animation: film-marquee 26s linear infinite;
+}
+
+.animate-dash-flow {
+  animation: dash-flow 2.2s linear infinite;
+}
+
+.animate-orbit-slow {
+  transform-origin: center;
+  animation: orbit-slow 24s linear infinite;
+}
+
+.animate-orbit-reverse {
+  transform-origin: center;
+  animation: orbit-reverse 18s linear infinite;
+}
+
+.animate-pulse-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pulse-node 2.6s ease-in-out infinite;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(18, 20, 26, 0.16);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(37, 99, 235, 0.45);
+}

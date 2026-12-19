@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+encoder/models/
+encoder/shards/
+encoder/output/
+encoder/test_output/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+.wrangler/
+.dev.vars
+*.tsbuildinfo
+
+# Model weights & binaries
+*.onnx
+*.onnx_data
+*.bin
+*.safetensors
+*.mp4
+*.shard
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.env
+.env.local

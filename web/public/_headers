@@ -1,0 +1,11 @@
+/embed
+  Content-Security-Policy: frame-ancestors https://x.com https://*.x.com https://twitter.com https://*.twitter.com;
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/embed.html
+  Content-Security-Policy: frame-ancestors https://x.com https://*.x.com https://twitter.com https://*.twitter.com;
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/embed/*
+  Content-Security-Policy: frame-ancestors https://x.com https://*.x.com https://twitter.com https://*.twitter.com;
+  Referrer-Policy: strict-origin-when-cross-origin
