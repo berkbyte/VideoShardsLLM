@@ -1,7 +1,8 @@
 # VideoShardsLLM: Error-Resilient Video-Sharded Weight Delivery and Zero-Server In-Browser WebGPU Inference for Large Language Models
 
 **Berk Yıldırım**  
-Independent Researcher  
+Istanbul University  
+Email: `brkyldrmhkk@gmail.com`  
 GitHub: `https://github.com/berkbyte/VideoShardsLLM` · X: `https://x.com/besiktaspokemon`  
 Live Reference Implementation: `https://videoshardsllm.pages.dev`  
 *December 2026*
