@@ -3,6 +3,7 @@
 **Berk Yıldırım**  
 Istanbul University  
 Email: `brkyldrmhkk@gmail.com`  
+DOI: `10.5281/zenodo.25432887` (`https://doi.org/10.5281/zenodo.25432887`)  
 GitHub: `https://github.com/berkbyte/VideoShardsLLM` · X: `https://x.com/besiktaspokemon`  
 Live Reference Implementation: `https://videoshardsllm.pages.dev`  
 *December 2026*
@@ -204,7 +205,8 @@ We presented **VideoShardsLLM**, demonstrating that lossy consumer video streams
   author        = {Y{\i}ld{\i}r{\i}m, Berk},
   year          = {2026},
   month         = {December},
-  howpublished  = {\url{https://videoshardsllm.pages.dev}},
-  note          = {Preprint. Reference implementation and empirical evaluation on Qwen3-0.6B and Qwen3-1.7B.}
+  publisher     = {Zenodo},
+  doi           = {10.5281/zenodo.25432887},
+  url           = {https://doi.org/10.5281/zenodo.25432887}
 }
 ```

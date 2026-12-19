@@ -2,6 +2,7 @@
 
 **Error-Resilient Video-Sharded Weight Delivery & Zero-Server In-Browser WebGPU Inference for Large Language Models**
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25432887.svg)](https://doi.org/10.5281/zenodo.25432887)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-videoshardsllm.pages.dev-2563EB?style=flat-square)](https://videoshardsllm.pages.dev)
 [![Paper](https://img.shields.io/badge/Paper-Markdown%20%7C%20LaTeX-FF5A36?style=flat-square)](./paper/VideoShardsLLM_Paper.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
@@ -82,7 +83,8 @@ If you build on or reference this work, please cite:
   author        = {Y{\i}ld{\i}r{\i}m, Berk},
   year          = {2026},
   month         = {December},
-  howpublished  = {\url{https://videoshardsllm.pages.dev}},
-  note          = {Preprint and reference implementation.}
+  publisher     = {Zenodo},
+  doi           = {10.5281/zenodo.25432887},
+  url           = {https://doi.org/10.5281/zenodo.25432887}
 }
 ```
