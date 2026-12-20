@@ -86,6 +86,7 @@ function EmbedPlayerInner() {
   const [framesDecoded, setFramesDecoded] = useState(0);
   const [totalFrames, setTotalFrames] = useState(0);
   const [decodeFps, setDecodeFps] = useState(0);
+  const [decodeBackend, setDecodeBackend] = useState<"webgpu" | "cpu" | null>(null);
   const [rsRepairedBytes, setRsRepairedBytes] = useState(0);
   const [verifiedShards, setVerifiedShards] = useState(0);
   const [cachedShards, setCachedShards] = useState(0);
@@ -271,6 +272,7 @@ function EmbedPlayerInner() {
               workerFps[wIdx] = 0;
             }
             if (msg.lastShardSha256) setLastSha256(msg.lastShardSha256);
+            if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
 
             const sumFrames = shardFrames.reduce((a, b) => a + b, 0);
             const sumFps = Math.round(workerFps.reduce((a, b) => a + b, 0) * 10) / 10;
@@ -560,7 +562,7 @@ function EmbedPlayerInner() {
 
               <div className="p-2.5 rounded-2xl bg-[#EFF6FF] border border-[#2563EB]/20">
                 <div className="font-mono-tech text-[9px] text-[#2563EB] uppercase tracking-wider font-semibold">
-                  WebCodecs Speed
+                  {decodeBackend === "webgpu" ? "WebGPU Shader FPS" : "WebCodecs Speed"}
                 </div>
                 <div className="font-mono-tech text-sm font-bold text-[#2563EB]">
                   {decodeFps > 0 ? `${decodeFps} FPS` : instantBoot ? "Instant" : "—"}

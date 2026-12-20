@@ -7,6 +7,7 @@ import {
   writeVerifiedShard,
 } from "../lib/opfs";
 import { FrameDecoder, sha256Hex } from "../lib/protocol";
+import { WebGpuFrameExtractor } from "../lib/webgpu-decoder";
 import type {
   DecoderWorkerOutMessage,
   ManifestShardEntry,
@@ -73,6 +74,8 @@ async function decodeShardMp4(
   const mp4ArrayBuffer = await resp.arrayBuffer();
 
   const frameDecoder = new FrameDecoder(blockSize, rsNsym);
+  let gpuExtractor = await WebGpuFrameExtractor.create(blockSize, rsNsym);
+  let decodeBackend: "webgpu" | "cpu" = gpuExtractor ? "webgpu" : "cpu";
   const decodedFrames = new Map<number, Uint8Array>();
   let expectedFrames = shard.frames;
   let totalRsCorrected = 0;
@@ -101,30 +104,43 @@ async function decodeShardMp4(
     pendingFrames++;
     const work = async () => {
       try {
-        const format = frame.format;
-        // Hardware decoders output NV12 or I420 (both have full-resolution Y plane at plane 0).
-        const allocSize = frame.allocationSize();
-        if (reusableFrameBuf.byteLength < allocSize) {
-          reusableFrameBuf = new Uint8Array(allocSize);
-        }
-        const target = reusableFrameBuf.subarray(0, allocSize);
-        const layout = await frame.copyTo(target);
-        const plane0 = layout[0];
-        const yPlane = target.subarray(plane0.offset);
-        const stride = plane0.stride;
-
-        // Sanity: NV12 / I420 / I420A / I422 / I444 all have 1 byte per luma pixel in plane 0.
-        if (
-          format &&
-          !format.startsWith("I420") &&
-          !format.startsWith("NV12") &&
-          !format.startsWith("I422") &&
-          !format.startsWith("I444")
-        ) {
-          throw new Error(`Unexpected VideoFrame pixel format: ${format}`);
+        let res;
+        if (gpuExtractor) {
+          try {
+            const packed = await gpuExtractor.extractFrameBytes(frame);
+            res = frameDecoder.decodePackedFrameBytes(packed);
+          } catch {
+            // Graceful fallback to CPU plane-0 copyTo if external texture import fails
+            gpuExtractor.destroy();
+            gpuExtractor = null;
+            decodeBackend = "cpu";
+          }
         }
 
-        const res = frameDecoder.decodeLumaPlane(yPlane, stride);
+        if (!res) {
+          const format = frame.format;
+          const allocSize = frame.allocationSize();
+          if (reusableFrameBuf.byteLength < allocSize) {
+            reusableFrameBuf = new Uint8Array(allocSize);
+          }
+          const target = reusableFrameBuf.subarray(0, allocSize);
+          const layout = await frame.copyTo(target);
+          const plane0 = layout[0];
+          const yPlane = target.subarray(plane0.offset);
+          const stride = plane0.stride;
+
+          if (
+            format &&
+            !format.startsWith("I420") &&
+            !format.startsWith("NV12") &&
+            !format.startsWith("I422") &&
+            !format.startsWith("I444")
+          ) {
+            throw new Error(`Unexpected VideoFrame pixel format: ${format}`);
+          }
+          res = frameDecoder.decodeLumaPlane(yPlane, stride);
+        }
+
         framesProcessed++;
         totalRsCorrected += res.rsCorrectedBytes;
 
@@ -151,6 +167,7 @@ async function decodeShardMp4(
             rsCorrectedBytes: totalRsCorrected,
             verifiedShards: verifiedSoFar,
             cachedShards: cachedSoFar,
+            decodeBackend,
           });
         }
       } catch (err) {
@@ -261,6 +278,10 @@ async function decodeShardMp4(
   await videoDecoder.flush();
   videoDecoder.close();
   await frameQueue;
+  if (gpuExtractor) {
+    (gpuExtractor as WebGpuFrameExtractor).destroy();
+    gpuExtractor = null;
+  }
 
   if (decodeError) {
     throw decodeError;

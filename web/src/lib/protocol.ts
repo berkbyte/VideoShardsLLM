@@ -375,10 +375,16 @@ export class FrameDecoder {
       }
     }
 
+    return this.decodePackedFrameBytes(this.frameBytes);
+  }
+
+  public decodePackedFrameBytes(frameBytes: Uint8Array): DecodedFrameResult {
+    const { totalInnerBytes, rsNsym, rsBlocksPerFrame, rsK } = this.geo;
+
     // 1. Descramble & decode 48-byte header (fast-path CRC check before RS decode)
     const encHeader = new Uint8Array(HEADER_ENCODED_LEN);
     for (let i = 0; i < HEADER_ENCODED_LEN; i++) {
-      encHeader[i] = this.frameBytes[i] ^ this.hdrMask[i];
+      encHeader[i] = frameBytes[i] ^ this.hdrMask[i];
     }
 
     let totalCorrected = 0;
@@ -448,7 +454,7 @@ export class FrameDecoder {
       for (let j = 0; j < rsK; j++) {
         const interIdx = j * rsBlocksPerFrame + blk;
         payloadPadded[dstBase + j] =
-          this.frameBytes[HEADER_ENCODED_LEN + interIdx] ^ payMask[interIdx];
+          frameBytes[HEADER_ENCODED_LEN + interIdx] ^ payMask[interIdx];
       }
     }
 
@@ -462,7 +468,7 @@ export class FrameDecoder {
     for (let blk = 0; blk < rsBlocksPerFrame; blk++) {
       for (let j = 0; j < RS_NSIZE; j++) {
         const interIdx = j * rsBlocksPerFrame + blk;
-        cw[j] = this.frameBytes[HEADER_ENCODED_LEN + interIdx] ^ payMask[interIdx];
+        cw[j] = frameBytes[HEADER_ENCODED_LEN + interIdx] ^ payMask[interIdx];
       }
       const res = rsDecode(cw, rsNsym);
       if (!res) {
