@@ -114,6 +114,10 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   env.allowLocalModels = false;
   env.allowRemoteModels = true;
   env.useBrowserCache = false;
+  // Reduce WASM linear-memory pressure for large single-file 1.4GB+ ONNX models (e.g. Qwen3-1.7B)
+  if (env.backends?.onnx?.wasm) {
+    env.backends.onnx.wasm.numThreads = 1;
+  }
 
   self.postMessage({
     type: "status",
@@ -126,6 +130,12 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   const gpuCheck = await detectWebGpu();
   let warning: string | undefined;
 
+  const lowMemSessionOptions = {
+    enableCpuMemArena: false,
+    enableMemPattern: false,
+    graphOptimizationLevel: "disabled" as const,
+  };
+
   if (gpuCheck.supported) {
     activeDevice = "webgpu";
     try {
@@ -137,6 +147,7 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
       model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
         device: "webgpu",
         dtype: manifest.dtype as "q4f16" | "q4",
+        session_options: lowMemSessionOptions,
       });
     } catch (err) {
       warning = `WebGPU initialization failed (${
@@ -157,6 +168,7 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
     model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
       device: "wasm",
       dtype: manifest.dtype as "q4f16" | "q4",
+      session_options: lowMemSessionOptions,
     });
   }
 
