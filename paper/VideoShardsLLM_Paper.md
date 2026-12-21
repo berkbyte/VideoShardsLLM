@@ -154,7 +154,27 @@ Table 2 reports live browser measurements in Chromium.
 | **Single X-Reencoded Slice (512 KB)** | Second boot (OPFS cache) | **Cached — Instant Boot** (6.7s) | 0 video fetches ✓ |
 | **Full `Qwen3-0.6B` (12 Shards)** | Single worker (no CRC fast-path) | 28.5–36 FPS | 0 errors |
 | **Full `Qwen3-0.6B` (12 Shards)** | 3 workers + CRC-32 fast-path + 2×2 core | **64.1–89 FPS** (~2.5–3× speedup) | **12/12 SHA-256 ✓** |
-| **WebGPU Inference (`Qwen3-0.6B`)** | OPFS `fetch` interceptor → WebGPU | Live token streaming, 5 OPFS files | **0 `huggingface.co` calls ✓** |
+| **WebGPU Compute Shader (`v1` 1080p)** | Zero-copy `GPUExternalTexture` (3-pass WGSL) | **86.4 FPS** (single worker) | **100% SHA-256 ✓** |
+| **WebGPU Inference (`Qwen3-0.6B` / `1.7B`)** | OPFS `fetch` interceptor → WebGPU | Live token streaming, 0 HF calls | **100% OPFS ✓** |
+
+---
+
+## 4.4 Next-Generation Channel Coding: Approaching the H.264 Shannon Limit (`v2-4K` & `PAS-12`)
+
+While `v1` (`8×8` binary Luma @ 30 fps) achieves 100% bit-exact recovery at `2.99 KB/frame` (`90.0 KB/s`, requiring 28 videos / 261 min for `Qwen3-1.7B`), it utilizes only ~20% of a `4500 kbps` H.264 pipe. We conducted a systematic 13-generation empirical Shannon mutual-information study on real `Qwen3-1.7B` and `Qwen3-4B` weights under strict steady-state VBV (`-crf 27 -maxrate 4500k -bufsize 4500k`) and live 4K CDN transcoding (`video.twimg.com`, `3840×2160`, `19.94 Mbps`):
+
+1. **Tensor-Aware Lossless Pre-Compression (`VS2Z`):** Auditing block-wise order-0 byte/nibble/FP16 entropy of `Qwen3-1.7B-ONNX` (`1,360.01 MB`) yields a true Shannon entropy floor of `1,076.7 MB`. Streaming 256 KB **Adaptive Byte-Shuffle (`raw / stride-2 / stride-4`) + Deflate** achieves `1,086.5 MB` (**20.1% lossless reduction**, **99.1%** of the entropy floor; `2,764.41 MB → 2,307.68 MB` / **16.5%** on `Qwen3-4B-Instruct-2507`), decoding natively in browsers via `DecompressionStream('deflate')`.
+2. **`libx264` Cold-Start Warm-Up Discovery:** Single-pass `libx264` rate control (`rc_lookahead=40`) induces a 2× noise spike (`σ = 11.2 → 5.5`) during the first 40 frames (`6.0 s` at `6 fps`). Prepending a 36-frame calibration preamble (`0.1%` overhead on a 50-minute video) eliminates cold-start failures completely.
+3. **H.264-Cooperative Probabilistic Amplitude Shaping (`v12 PAS-12` — 1080p Record):** Adapting Böcherer's optical-fiber PAS to H.264's variance-adaptive quantization (`aq-mode=1`) and CABAC via a fixed-length 2-cell shell shaper (32 lowest-$L_2$-energy pairs over 6 symmetric amplitudes = 12 levels, `3.5 bits/cell`), systematic `Z=64` Quasi-Cyclic IRA-LDPC (placing all parity bits into uniform sign bits), and prior-aware Bayes Max-Log-MAP LLRs (`+ ln P(m)`) reaches **`259.0 KB/s` (`43.16 KB/frame`, 88.5% of the empirical H.264 Shannon limit)** at `3840 kbps` — shrinking `Qwen3-1.7B` from `261 min / 12.1 GB` down to **`71.6 min / 1.92 GB` (`1.41×` raw model size, `18.3×` fewer frames)** with 100% SHA-256 recovery.
+4. **Live 4K CDN Verification (`v2-4K Zırhlı` — Single-Video 4B LLM):** On X's live 4K CDN (`video.twimg.com`, `3840×2160 @ 6 fps`, `19.94 Mbps` measured live), `4×4` Gray-coded PAM-8 (`Δ=31`) + border-calibrated `1/σ_f²` Max-Log-MAP BICM-LLR + 3-second Cross-GOP algebraic coprime interleaving + `Z=64 QC-IRA-LDPC(128,88)` + syndrome-guided `RS(255,245)` erasure achieved **`0/3,397` unconverged LDPC blocks and `0` RS byte errors (`100% SHA-256 PASS`)** at **`747.9 KB/s` (`124.65 KB/frame`, `41.7×` v1)** (`815.9 KB/s` at `kb=96`). This packs the entire **`Qwen3-4B-Instruct-2507` (4B, `2.76 GB`)** into **ONE single 52.8-minute 4K video (`19,008` frames — `25×` fewer frames than `v1`'s 1.7B encoding)**.
+
+| Protocol Generation | Resolution & Codec | Channel | Net KB/Frame | Net KB/s | `Qwen3-1.7B` (Video) | `Qwen3-4B` (Video) | Verified Result |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`v1` (Baseline)** | `1080p` `8×8` Bin @ 30fps + RS(255,204) | X 1080p (`3.56 Mbps`) | `2.99 KB` | `90.0` | `261.0 min` (28 vids) | `525 min` (56 vids) | **100% SHA-256 ✓** |
+| **`v11` Armored** | `1080p` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,96)` | Stress `-crf 28 4000k` | `33.78 KB` | `202.7` | `91.5 min` (1 vid) | `194 min` (2 vids) | **0 LDPC / 0 RS ✓** |
+| **`v12` `PAS-12`** | `1080p` `4×4` Shell PAS-12 @ 6fps + Bayes LLR | X 1080p (`3.84 Mbps`) | `43.16 KB` | `259.0` | **`71.6 min` (`1.92 GB`, `1.41×`)** | `152 min` (2 vids) | **100% SHA-256 ✓** |
+| **`v2-4K` Zırhlı** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,88)`** | **LIVE X 4K (`19.94 Mbps`)** | **`124.65 KB`** | **`747.9`** | **`24.8 min` (1 vid)** | **`52.8 min` (1 vid, 19k f)** | **0 LDPC / 0 RS ✓** |
+| **`v2-4K` Turbo** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,96)`** | **LIVE X 4K (`19.94 Mbps`)** | **`135.98 KB`** | **`815.9`** | **`22.7 min` (1 vid)** | **`48.3 min` (1 vid)** | **100% SHA-256 ✓** |
 
 ---
 

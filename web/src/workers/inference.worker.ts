@@ -79,9 +79,17 @@ self.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   return originalFetch(input, init);
 };
 
-async function detectWebGpu(): Promise<{ supported: boolean; reason?: string }> {
+async function detectWebGpu(): Promise<{
+  supported: boolean;
+  hasF16?: boolean;
+  reason?: string;
+}> {
   const nav = self.navigator as Navigator & {
-    gpu?: { requestAdapter: () => Promise<unknown | null> };
+    gpu?: {
+      requestAdapter: (opts?: { powerPreference?: string }) => Promise<{
+        features?: Set<string>;
+      } | null>;
+    };
   };
   if (!nav.gpu) {
     return {
@@ -90,14 +98,18 @@ async function detectWebGpu(): Promise<{ supported: boolean; reason?: string }> 
     };
   }
   try {
-    const adapter = await nav.gpu.requestAdapter();
+    // Prefer discrete GPU on dual-GPU laptops (e.g. Intel iGPU + NVIDIA/AMD dGPU)
+    const adapter =
+      (await nav.gpu.requestAdapter({ powerPreference: "high-performance" })) ??
+      (await nav.gpu.requestAdapter());
     if (!adapter) {
       return {
         supported: false,
         reason: "No compatible WebGPU adapter was found.",
       };
     }
-    return { supported: true };
+    const hasF16 = Boolean(adapter.features && adapter.features.has("shader-f16"));
+    return { supported: true, hasF16 };
   } catch (err) {
     return {
       supported: false,
@@ -187,13 +199,24 @@ async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
     throw new Error("Model is not loaded yet.");
   }
 
+  // Bound conversation window for weak/integrated GPUs (~2048-token KV-cache ceiling)
+  const MAX_HISTORY_CHARS = 6000;
+  const trimmedHistory: ChatMessage[] = [];
+  let charBudget = MAX_HISTORY_CHARS;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (trimmedHistory.length > 0 && charBudget - m.content.length < 0) break;
+    trimmedHistory.unshift(m);
+    charBudget -= m.content.length;
+  }
+
   const promptMessages: ChatMessage[] = [
     {
       role: "system",
       content:
         "You are VideoShardsLLM, a helpful local AI assistant running directly in the user's browser from weights streamed out of X videos. Keep answers clear, friendly, and concise.",
     },
-    ...messages,
+    ...trimmedHistory,
   ];
 
   // Apply chat template (disable Qwen3 verbose thinking if supported, or handle gracefully)

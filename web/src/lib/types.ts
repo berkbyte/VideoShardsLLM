@@ -1,10 +1,19 @@
 export interface ManifestCodec {
   w: number;
   h: number;
-  b: number; // block size (8 or 12)
-  rs: number; // RS parity bytes per 255-byte codeword (default 51)
+  b: number; // block size (8 or 12 for v1, 4 for v2-4K)
+  rs: number; // RS parity bytes per 255-byte codeword
   fps: number;
-  rep: number;
+  rep?: number;
+  // v2-4K optional fields
+  m?: number; // PAM-M levels (8)
+  warmup?: number;
+  sb_frames?: number;
+  ldpc_nb?: number;
+  ldpc_kb?: number;
+  ldpc_z?: number;
+  stride?: number;
+  vs2z_block?: number;
 }
 
 export interface ManifestFileEntry {
@@ -22,6 +31,8 @@ export interface ManifestShardEntry {
   frames: number;
   video: string;
   url: string;
+  superblocks?: number;
+  duration_min?: number;
 }
 
 export interface XManifest {
@@ -30,6 +41,8 @@ export interface XManifest {
   model_id: string;
   dtype: string;
   total_bytes: number;
+  vs2z_bytes?: number;
+  vs2z_sha256?: string;
   codec: ManifestCodec;
   files: ManifestFileEntry[];
   shards: ManifestShardEntry[];

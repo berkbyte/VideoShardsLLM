@@ -1,0 +1,87 @@
+{
+  "v": 2,
+  "profile": "4k_z",
+  "model_id": "onnx-community/Qwen3-4B-Instruct-2507-ONNX",
+  "dtype": "q4f16",
+  "total_bytes": 2898698557,
+  "vs2z_bytes": 2419776575,
+  "vs2z_sha256": "87166296e01de6d4e6077fdf4e3546efeba3a88fc1b8ef8577f8c3c1dbf64fcb",
+  "codec": {
+    "w": 3840,
+    "h": 2160,
+    "b": 4,
+    "m": 8,
+    "fps": 6,
+    "warmup": 36,
+    "sb_frames": 18,
+    "ldpc_nb": 128,
+    "ldpc_kb": 88,
+    "ldpc_z": 64,
+    "rs": 10,
+    "stride": 1549949,
+    "vs2z_block": 262144
+  },
+  "files": [
+    {
+      "p": "chat_template.jinja",
+      "o": 0,
+      "s": 2630,
+      "h": "64f85b198065d0fba2a81f37e10ed68161ce2c19a754c7100e67e0ca2ee9c326"
+    },
+    {
+      "p": "config.json",
+      "o": 2630,
+      "s": 1834,
+      "h": "42558142027cd0ce5dca24b1f09883add6c55b1f80dcba2ee046af80ee96e912"
+    },
+    {
+      "p": "generation_config.json",
+      "o": 4464,
+      "s": 247,
+      "h": "f7d05af39b85275fb5390f14715092795e19ffce8823f87e3296f33eff3af82b"
+    },
+    {
+      "p": "onnx/model_q4f16.onnx",
+      "o": 4711,
+      "s": 437655,
+      "h": "6e603b4d2324fa94a1c1fc927d1f985da78413afcffa27b02b008d909eccc4a8"
+    },
+    {
+      "p": "onnx/model_q4f16.onnx_data",
+      "o": 442366,
+      "s": 2094347264,
+      "h": "d2b17463255a120a6d4e88c60e24bb6be6607ab6e34dd89b62234879bfd6ce0d"
+    },
+    {
+      "p": "onnx/model_q4f16.onnx_data_1",
+      "o": 2094789630,
+      "s": 794787840,
+      "h": "6c0d3b7ee94fa08c2dc766dfa4c5b790e492077701847b40fa001f648f3ebded"
+    },
+    {
+      "p": "tokenizer.json",
+      "o": 2889577470,
+      "s": 9117040,
+      "h": "e7a95fce95bf5b0946d0ddb3f9d7caa030b7e850bbe92b0edb26bcf563e9f3d5"
+    },
+    {
+      "p": "tokenizer_config.json",
+      "o": 2898694510,
+      "s": 4047,
+      "h": "15cd319f80abfb15ebac3ee9a8c403f676b3d9a8bb44104556a207d6c67fd3dd"
+    }
+  ],
+  "shards": [
+    {
+      "id": 0,
+      "offset": 0,
+      "size": 2419776575,
+      "sha256": "87166296e01de6d4e6077fdf4e3546efeba3a88fc1b8ef8577f8c3c1dbf64fcb",
+      "superblocks": 1054,
+      "frames": 19008,
+      "duration_min": 52.8,
+      "video": "qwen3_4b_4k.mp4",
+      "url": ""
+    }
+  ]
+}

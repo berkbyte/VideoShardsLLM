@@ -8,19 +8,29 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 [![Creator](https://img.shields.io/badge/X-@besiktaspokemon-12141A?style=flat-square)](https://x.com/besiktaspokemon)
 
-**VideoShardsLLM** stores the complete 4-bit neural weights of a billion-parameter LLM (`Qwen3-1.7B-ONNX`) inside standard 1080p H.264 MP4 videos, decodes them natively in the browser via hardware-accelerated **WebCodecs**, repairs & verifies every shard bit-for-bit with **Reed-Solomon FEC + SHA-256** into **OPFS**, and runs inference directly on the user's GPU via **WebGPU** — with **zero external model servers, zero installs, and zero runtime requests to Hugging Face**.
+**VideoShardsLLM** stores the complete 4-bit neural weights of billion-parameter LLMs (**`Qwen3-4B-Instruct-2507`** in **ONE single 52.8-minute 4K video** with `v2-4K`, or **`Qwen3-1.7B`** across 1080p shards with `v1`) inside standard H.264 MP4 videos on X, decodes them natively in the browser via hardware-accelerated **WebCodecs + WebGPU**, repairs & verifies every byte bit-for-bit into **OPFS**, and runs inference directly on the user's GPU via **WebGPU** — with **zero external model servers, zero installs, and zero runtime requests to Hugging Face**.
+
+---
+
+## Protocol Evolution (`v1` → `v12 PAS-12` → `v2-4K`)
+
+| Protocol | Codec & FEC | Channel | Net KB/Frame | Net KB/s | `Qwen3-1.7B` | `Qwen3-4B-Instruct` | Verification |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`v1` (1080p)** | `8×8` Binary @ 30fps + RS(255,204) + WebGPU Shader | X 1080p (`3.56 Mbps`) | `2.99 KB` | `90.0` | `261 min` (28 vids) | `525 min` (56 vids) | **100% SHA-256 ✓** |
+| **`v12 PAS-12` (1080p)** | `4×4` Shell PAS-12 @ 6fps + Bayes LLR + `Z=64 QC-LDPC` + `VS2Z` | X 1080p (`3.84 Mbps`) | `43.16 KB` | `259.0` | **`71.6 min` (`1.92 GB`, `1.41×`)** | `152 min` (2 vids) | **100% SHA-256 ✓** |
+| **`v2-4K Zırhlı` (4K)** | **`4×4` Gray PAM-8 @ 6fps + `Z=64 QC-LDPC(128,88)` + RS(255,245) + `VS2Z`** | **LIVE X 4K (`19.94 Mbps`)** | **`124.65 KB`** (`41.7×`!) | **`747.9`** | **`24.8 min` (1 vid)** | **`52.8 min` (1 vid, 19k frames)** | **0 LDPC / 0 RS ✓** |
 
 ---
 
 ## Architecture
 
 ```
-ONNX 4-bit Weights (Qwen3-1.7B / Qwen3-0.6B)
-  └─▶ Deterministic 50 MiB Sharding + SHA-256 Manifest
-        └─▶ 1080p Luma-Only (Y=16/235) 8×8 Blocks + Checkerboard Calibration + 25% RS(255,204) FEC
-              └─▶ Any Lossy H.264 Video CDN (e.g., X / YouTube / MP4 Range HTTP)
+ONNX 4-bit Weights (Qwen3-4B-Instruct-2507 / Qwen3-1.7B)
+  └─▶ VS2Z Streaming Adaptive Byte-Shuffle (raw/s2/s4) + Deflate (~16.5–20.1% lossless reduction)
+        └─▶ v2-4K: 3840×2160 @ 6fps 4×4 Gray PAM-8 + 3s Cross-GOP Interleaving + Z=64 QC-IRA-LDPC + RS(255,245)
+              └─▶ Any Lossy H.264 Video CDN (Live-Verified on X 4K video.twimg.com @ 19.94 Mbps!)
                     └─▶ Browser Web Workers: mp4box.js + Hardware WebCodecs VideoDecoder
-                          └─▶ CRC-32 Fast Path / GF(256) RS Repair + SHA-256 → OPFS Zero-Copy Vault
+                          └─▶ Border-Calibrated BICM-LLR + QC-LDPC + Syndrome-Erasure RS + Native Deflate → OPFS
                                 └─▶ Worker fetch() Interceptor → @huggingface/transformers (WebGPU / WASM)
 ```
 

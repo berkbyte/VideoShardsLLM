@@ -83,6 +83,52 @@ export async function writeVerifiedShard(
   }
 }
 
+export async function openStreamingShardWriter(
+  manifestKey: string,
+  shardId: number
+): Promise<{
+  writeChunk(chunk: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+}> {
+  const shardsDir = await getShardsDir(manifestKey, true);
+  const fileHandle = await shardsDir.getFileHandle(shardFilename(shardId), {
+    create: true,
+  });
+  const anyHandle = fileHandle as unknown as {
+    createSyncAccessHandle?: () => Promise<{
+      truncate(size: number): void;
+      write(buffer: BufferSource, options?: { at?: number }): number;
+      flush(): void;
+      close(): void;
+    }>;
+  };
+  let pos = 0;
+  if (typeof anyHandle.createSyncAccessHandle === "function") {
+    const access = await anyHandle.createSyncAccessHandle();
+    access.truncate(0);
+    return {
+      async writeChunk(chunk: Uint8Array) {
+        access.write(chunk as BufferSource, { at: pos });
+        pos += chunk.byteLength;
+      },
+      async close() {
+        access.flush();
+        access.close();
+      },
+    };
+  }
+  const writable = await fileHandle.createWritable();
+  return {
+    async writeChunk(chunk: Uint8Array) {
+      await writable.write(chunk as BufferSource);
+      pos += chunk.byteLength;
+    },
+    async close() {
+      await writable.close();
+    },
+  };
+}
+
 export async function saveManifestToOpfs(
   manifestKey: string,
   manifest: XManifest

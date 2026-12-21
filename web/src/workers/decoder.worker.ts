@@ -3,10 +3,31 @@
 import * as MP4Box from "mp4box";
 import {
   isShardCachedAndValid,
+  openStreamingShardWriter,
   saveManifestToOpfs,
   writeVerifiedShard,
 } from "../lib/opfs";
 import { FrameDecoder, sha256Hex } from "../lib/protocol";
+import {
+  V2_BITS_PER_FRAME,
+  V2_INTERLEAVE_STRIDE,
+  V2_LDPC_K_BYTES,
+  V2_LDPC_N,
+  V2_N_LDPC_PER_SB,
+  V2_N_RS_PER_SB,
+  V2_RS_K,
+  V2_RS_NSIZE,
+  V2_RS_NSYM,
+  V2_SB_CAP_BYTES,
+  V2_SB_FRAMES,
+  V2_SB_INFO_BYTES,
+  V2_SB_RAW_BITS,
+  V2_WARMUP_FRAMES,
+  V2QcLdpcDecoder,
+  extractV2FrameLlrsFromYPlane,
+  rsDecodeWithErasures,
+  vs2zDecompressBlock,
+} from "../lib/v2-protocol";
 import { WebGpuFrameExtractor } from "../lib/webgpu-decoder";
 import type {
   DecoderWorkerOutMessage,
@@ -341,6 +362,308 @@ async function decodeShardMp4(
   };
 }
 
+/**
+ * Decode a VideoShardsLLM v2-4K Zırhlı MP4 (3840x2160 @ 6fps, 4x4 Gray PAM-8,
+ * Z=64 QC-IRA-LDPC + Syndrome-Erasure RS + streaming VS2Z deflate) directly into OPFS.
+ */
+async function decodeV2ShardToOpfs(
+  manifest: XManifest,
+  manifestKey: string,
+  shard: ManifestShardEntry,
+  shardIndex: number,
+  totalShards: number,
+  verifiedSoFar: number,
+  cachedSoFar: number
+): Promise<{ rsCorrectedBytes: number }> {
+  post({
+    type: "progress",
+    shardIndex,
+    totalShards,
+    shardId: shard.id,
+    status: "fetching",
+    framesDecoded: 0,
+    totalFrames: shard.frames,
+    fps: 0,
+    rsCorrectedBytes: 0,
+    verifiedShards: verifiedSoFar,
+    cachedShards: cachedSoFar,
+  });
+
+  const resp = await fetch(shard.url, { mode: "cors" });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch v2 shard ${shard.id}: HTTP ${resp.status}`);
+  }
+  const mp4ArrayBuffer = await resp.arrayBuffer();
+
+  const warmupFrames = manifest.codec.warmup ?? V2_WARMUP_FRAMES;
+  const sbFrames = manifest.codec.sb_frames ?? V2_SB_FRAMES;
+  const ldpcNb = manifest.codec.ldpc_nb ?? 128;
+  const ldpcKb = manifest.codec.ldpc_kb ?? 88;
+  const ldpcZ = manifest.codec.ldpc_z ?? 64;
+  const rsNsym = manifest.codec.rs ?? V2_RS_NSYM;
+  const stride = manifest.codec.stride ?? V2_INTERLEAVE_STRIDE;
+
+  const qc = new V2QcLdpcDecoder(ldpcNb, ldpcKb, ldpcZ, 3);
+  const kBytes = qc.K >>> 3;
+  const sbLlrs = new Float32Array(V2_SB_RAW_BITS);
+  const cwLlr = new Float32Array(V2_LDPC_N);
+  const infoBytes = new Uint8Array(V2_SB_INFO_BYTES);
+  const ldpcFailed = new Uint8Array(V2_N_LDPC_PER_SB);
+  const rsCw = new Uint8Array(V2_RS_NSIZE);
+  const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
+
+  const writer = await openStreamingShardWriter(manifestKey, shard.id);
+  const vs2zExpected = manifest.vs2z_bytes ?? shard.size;
+  let vs2zReceived = 0;
+  let vs2zBuf = new Uint8Array(0);
+  let vs2zHeaderParsed = false;
+  let vs2zBlocksLeft = 0;
+
+  let framesSeen = 0;
+  let sbLocalFrame = 0;
+  let sbIdx = 0;
+  let totalRsCorrected = 0;
+  let reusableFrameBuf = new Uint8Array(0);
+  const decodeStartMs = performance.now();
+  let lastProgressMs = 0;
+
+  let videoDecoder: VideoDecoder | null = null;
+  let decodeError: Error | null = null;
+  let frameQueue: Promise<void> = Promise.resolve();
+  let pendingFrames = 0;
+  let pendingResolve: (() => void) | null = null;
+  const notifyFrameDone = () => {
+    if (pendingResolve) {
+      const r = pendingResolve;
+      pendingResolve = null;
+      r();
+    }
+  };
+
+  const feedVs2zBytes = async (chunk: Uint8Array) => {
+    const merged = new Uint8Array(vs2zBuf.byteLength + chunk.byteLength);
+    merged.set(vs2zBuf, 0);
+    merged.set(chunk, vs2zBuf.byteLength);
+    vs2zBuf = merged;
+
+    let pos = 0;
+    if (!vs2zHeaderParsed) {
+      if (vs2zBuf.byteLength < 20) return;
+      const dv = new DataView(vs2zBuf.buffer, vs2zBuf.byteOffset, 20);
+      if (
+        vs2zBuf[0] !== 0x56 ||
+        vs2zBuf[1] !== 0x53 ||
+        vs2zBuf[2] !== 0x32 ||
+        vs2zBuf[3] !== 0x5a
+      ) {
+        throw new Error("Invalid VS2Z magic header in decoded v2 stream");
+      }
+      vs2zBlocksLeft = dv.getUint32(8, true);
+      vs2zHeaderParsed = true;
+      pos = 20;
+    }
+
+    while (vs2zBlocksLeft > 0 && vs2zBuf.byteLength - pos >= 9) {
+      const dv = new DataView(vs2zBuf.buffer, vs2zBuf.byteOffset + pos, 9);
+      const xformId = dv.getUint8(0);
+      const rawLen = dv.getUint32(1, true);
+      const compLen = dv.getUint32(5, true);
+      if (vs2zBuf.byteLength - pos < 9 + compLen) break;
+      const compSlice = vs2zBuf.subarray(pos + 9, pos + 9 + compLen);
+      const rawBlock = await vs2zDecompressBlock(xformId, rawLen, compSlice);
+      await writer.writeChunk(rawBlock);
+      pos += 9 + compLen;
+      vs2zBlocksLeft--;
+    }
+
+    if (pos > 0) {
+      vs2zBuf = vs2zBuf.slice(pos);
+    }
+  };
+
+  const processSuperBlock = async () => {
+    // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords
+    for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
+      const baseI = cwIdx * V2_LDPC_N;
+      for (let b = 0; b < V2_LDPC_N; b++) {
+        const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
+        cwLlr[b] = sbLlrs[idx];
+      }
+      const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 35, 0.75);
+      ldpcFailed[cwIdx] = ok ? 0 : 1;
+    }
+
+    // 2) Outer Syndrome-Guided Erasure RS(255, 245)
+    let outPos = 0;
+    for (let i = 0; i < V2_N_RS_PER_SB; i++) {
+      const erasePos: number[] = [];
+      for (let sym = 0; sym < V2_RS_NSIZE; sym++) {
+        const flatPos = sym * V2_N_RS_PER_SB + i;
+        rsCw[sym] = infoBytes[flatPos];
+        if (ldpcFailed[Math.floor(flatPos / kBytes)] !== 0) {
+          erasePos.push(sym);
+        }
+      }
+      const nErr = rsDecodeWithErasures(rsCw, rsNsym, erasePos);
+      if (nErr < 0) {
+        throw new Error(`v2-4K RS decode failed at super-block ${sbIdx}, codeword ${i}`);
+      }
+      totalRsCorrected += nErr;
+      sbOut.set(rsCw.subarray(0, V2_RS_K), outPos);
+      outPos += V2_RS_K;
+    }
+
+    // 3) Stream-decompress VS2Z blocks straight to OPFS
+    const take = Math.min(V2_SB_CAP_BYTES, vs2zExpected - vs2zReceived);
+    if (take > 0) {
+      await feedVs2zBytes(sbOut.subarray(0, take));
+      vs2zReceived += take;
+    }
+    sbIdx++;
+  };
+
+  const handleFrame = (frame: VideoFrame) => {
+    pendingFrames++;
+    const work = async () => {
+      try {
+        const curIdx = framesSeen++;
+        if (curIdx >= warmupFrames && vs2zReceived < vs2zExpected) {
+          const neededSize = frame.allocationSize();
+          if (reusableFrameBuf.byteLength < neededSize) {
+            reusableFrameBuf = new Uint8Array(neededSize);
+          }
+          const layout = await frame.copyTo(reusableFrameBuf);
+          const yStride = layout[0]?.stride ?? frame.codedWidth;
+          const yOffset = layout[0]?.offset ?? 0;
+          const ySlice = reusableFrameBuf.subarray(yOffset);
+
+          const payloadFidx = curIdx - warmupFrames;
+          extractV2FrameLlrsFromYPlane(
+            ySlice,
+            yStride,
+            payloadFidx,
+            sbLlrs,
+            sbLocalFrame * V2_BITS_PER_FRAME
+          );
+          sbLocalFrame++;
+
+          if (sbLocalFrame === sbFrames) {
+            sbLocalFrame = 0;
+            await processSuperBlock();
+          }
+        }
+
+        const now = performance.now();
+        if (now - lastProgressMs > 250 || framesSeen === shard.frames) {
+          lastProgressMs = now;
+          const elapsedSec = Math.max(0.001, (now - decodeStartMs) / 1000);
+          post({
+            type: "progress",
+            shardIndex,
+            totalShards,
+            shardId: shard.id,
+            status: "decoding",
+            framesDecoded: framesSeen,
+            totalFrames: shard.frames,
+            fps: Math.round((framesSeen / elapsedSec) * 10) / 10,
+            rsCorrectedBytes: totalRsCorrected,
+            verifiedShards: verifiedSoFar,
+            cachedShards: cachedSoFar,
+            decodeBackend: "cpu",
+          });
+        }
+      } catch (err) {
+        if (!decodeError) {
+          decodeError = err instanceof Error ? err : new Error(String(err));
+        }
+      } finally {
+        frame.close();
+        pendingFrames--;
+        notifyFrameDone();
+      }
+    };
+    frameQueue = frameQueue.then(work);
+  };
+
+  try {
+    const mp4boxFile = MP4Box.createFile();
+    const chunks: EncodedVideoChunk[] = [];
+    let decoderConfig: VideoDecoderConfig | null = null;
+
+    await new Promise<void>((resolve, reject) => {
+      mp4boxFile.onError = (e: string) => reject(new Error(`MP4Box error: ${e}`));
+      mp4boxFile.onReady = (info: MP4Box.Movie) => {
+        const videoTrack = info.videoTracks[0];
+        if (!videoTrack) {
+          reject(new Error("No video track found in v2-4K MP4"));
+          return;
+        }
+        const desc = extractAvcDescription(mp4boxFile, videoTrack.id);
+        decoderConfig = {
+          codec: videoTrack.codec,
+          codedWidth: videoTrack.track_width || manifest.codec.w,
+          codedHeight: videoTrack.track_height || manifest.codec.h,
+          description: desc,
+          hardwareAcceleration: "prefer-hardware",
+        };
+        mp4boxFile.setExtractionOptions(videoTrack.id, null, { nbSamples: 1000 });
+        mp4boxFile.start();
+      };
+      mp4boxFile.onSamples = (_id: number, _user: unknown, samples: MP4Box.Sample[]) => {
+        for (const s of samples) {
+          chunks.push(
+            new EncodedVideoChunk({
+              type: s.is_sync ? "key" : "delta",
+              timestamp: Math.round((s.cts * 1_000_000) / s.timescale),
+              duration: Math.round((s.duration * 1_000_000) / s.timescale),
+              data: s.data,
+            })
+          );
+        }
+        if (samples.length > 0) {
+          mp4boxFile.releaseUsedSamples(_id, chunks.length);
+        }
+      };
+
+      const buf = mp4ArrayBuffer as MP4Box.MP4BoxBuffer;
+      buf.fileStart = 0;
+      mp4boxFile.appendBuffer(buf);
+      mp4boxFile.flush();
+      resolve();
+    });
+
+    if (!decoderConfig) throw new Error("Failed to extract v2-4K VideoDecoderConfig");
+
+    videoDecoder = new VideoDecoder({
+      output: handleFrame,
+      error: (err) => {
+        decodeError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+    videoDecoder.configure(decoderConfig);
+
+    for (const chunk of chunks) {
+      if (decodeError) throw decodeError;
+      while (videoDecoder.decodeQueueSize > 8 || pendingFrames > 4) {
+        await new Promise<void>((r) => {
+          pendingResolve = r;
+          setTimeout(r, 10);
+        });
+      }
+      videoDecoder.decode(chunk);
+    }
+
+    await videoDecoder.flush();
+    await frameQueue;
+    videoDecoder.close();
+    if (decodeError) throw decodeError;
+  } finally {
+    await writer.close();
+  }
+
+  return { rsCorrectedBytes: totalRsCorrected };
+}
+
 self.onmessage = async (
   event: MessageEvent<{
     type: string;
@@ -389,6 +712,36 @@ self.onmessage = async (
           totalFrames: shard.frames,
           fps: 0,
           rsCorrectedBytes: 0,
+          verifiedShards,
+          cachedShards,
+          lastShardSha256: shard.sha256,
+        });
+        continue;
+      }
+
+      if (manifest.v === 2) {
+        const v2Res = await decodeV2ShardToOpfs(
+          manifest,
+          manifestKey,
+          shard,
+          i,
+          totalShards,
+          verifiedShards,
+          cachedShards
+        );
+        verifiedShards++;
+        totalRsCorrectedBytes += v2Res.rsCorrectedBytes;
+
+        post({
+          type: "progress",
+          shardIndex: i,
+          totalShards,
+          shardId: shard.id,
+          status: "done",
+          framesDecoded: shard.frames,
+          totalFrames: shard.frames,
+          fps: 0,
+          rsCorrectedBytes: v2Res.rsCorrectedBytes,
           verifiedShards,
           cachedShards,
           lastShardSha256: shard.sha256,

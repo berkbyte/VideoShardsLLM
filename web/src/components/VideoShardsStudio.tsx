@@ -1,0 +1,809 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { XMarkIcon } from "@/components/ArtVectors";
+import { clearAllOpfsCache, getManifestKey } from "@/lib/opfs";
+import type {
+  ChatMessage,
+  DecoderWorkerOutMessage,
+  XManifest,
+} from "@/lib/types";
+
+type AppPhase = "idle" | "fetching_manifest" | "decoding" | "loading_model" | "ready" | "error";
+
+interface ModelCatalogItem {
+  id: "v2" | "prod";
+  name: string;
+  badge: string;
+  codecLabel: string;
+  specLine: string;
+  vramLabel: string;
+  manifestUrl: string;
+  defaultTweetUrl: string;
+  tweetHandle: string;
+  tweetSummary: string;
+}
+
+const MODEL_CATALOG: ModelCatalogItem[] = [
+  {
+    id: "v2",
+    name: "Qwen3-4B-Instruct",
+    badge: "v2 · 4K · 1 Video",
+    codecLabel: "4K 4×4 PAM-8 + Z=64 QC-IRA-LDPC + VS2Z",
+    specLine: "4B params · q4f16 · 1 Single 52m 4K X Video · 19,008 frames",
+    vramLabel: "~3.5 GB VRAM",
+    manifestUrl: "/v2/manifest.json",
+    defaultTweetUrl: "https://x.com/besiktaspokemon",
+    tweetHandle: "@besiktaspokemon",
+    tweetSummary:
+      "Entire 4-billion-parameter Qwen3-4B-Instruct stored inside ONE 52-minute 4K X video (3840×2160 @ 6 fps, 25× fewer frames than v1).",
+  },
+  {
+    id: "prod",
+    name: "Qwen3-1.7B",
+    badge: "v1 · 1080p · Live",
+    codecLabel: "1080p 8×8 Luma + WebGPU Shader + RS(255,204)",
+    specLine: "1.7B params · q4f16 · 28 X Video Replies · 1920×1080",
+    vramLabel: "~1.9 GB VRAM",
+    manifestUrl: "/prod/manifest.json",
+    defaultTweetUrl: "https://x.com/besiktaspokemon/status/2134327925553971459",
+    tweetHandle: "@besiktaspokemon",
+    tweetSummary:
+      "Entire 1.7-billion-parameter Qwen3-1.7B stored across 28 1080p H.264 X video replies — 100% bit-exact SHA-256 recovery.",
+  },
+];
+
+const STARTER_PROMPTS = [
+  "How are your weights streamed out of an X video?",
+  "Write a fast TypeScript binary search in 10 lines.",
+  "Explain WebGPU in two short sentences.",
+];
+
+export function VideoShardsStudio() {
+  const [selectedId, setSelectedId] = useState<"v2" | "prod">("prod");
+  const [catalogManifests, setCatalogManifests] = useState<Record<string, XManifest | null>>({});
+
+  const [phase, setPhase] = useState<AppPhase>("idle");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
+  const [statusText, setStatusText] = useState("Ready to stream model weights from X.");
+
+  const [activeShardIdx, setActiveShardIdx] = useState(0);
+  const [totalShards, setTotalShards] = useState(0);
+  const [framesDecoded, setFramesDecoded] = useState(0);
+  const [totalFrames, setTotalFrames] = useState(0);
+  const [decodeFps, setDecodeFps] = useState(0);
+  const [decodeBackend, setDecodeBackend] = useState<"webgpu" | "cpu" | null>(null);
+  const [rsRepairedBytes, setRsRepairedBytes] = useState(0);
+  const [verifiedShards, setVerifiedShards] = useState(0);
+  const [cachedShards, setCachedShards] = useState(0);
+  const [lastSha256, setLastSha256] = useState<string | null>(null);
+  const [instantBoot, setInstantBoot] = useState(false);
+
+  const [device, setDevice] = useState<"webgpu" | "wasm" | null>(null);
+  const [opfsFilesServed, setOpfsFilesServed] = useState(0);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [tokensPerSec, setTokensPerSec] = useState(0);
+
+  const decoderWorkersRef = useRef<Worker[]>([]);
+  const inferenceWorkerRef = useRef<Worker | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Preload both manifests so UI immediately shows live availability + video preview!
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const results: Record<string, XManifest | null> = {};
+      for (const item of MODEL_CATALOG) {
+        try {
+          const r = await fetch(item.manifestUrl);
+          if (r.ok) {
+            results[item.id] = (await r.json()) as XManifest;
+          } else {
+            results[item.id] = null;
+          }
+        } catch {
+          results[item.id] = null;
+        }
+      }
+      if (!cancelled) {
+        setCatalogManifests(results);
+        // Auto-select v2-4K if its live X 4K URL is populated, otherwise default to live v1!
+        const v2Url = results.v2?.shards?.[0]?.url || "";
+        if (v2Url.length > 0) {
+          setSelectedId("v2");
+        } else {
+          setSelectedId("prod");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
+  useEffect(() => {
+    return () => {
+      for (const w of decoderWorkersRef.current) w.terminate();
+      inferenceWorkerRef.current?.terminate();
+    };
+  }, []);
+
+  const selectedModel = MODEL_CATALOG.find((m) => m.id === selectedId) || MODEL_CATALOG[1];
+  const activeManifest = catalogManifests[selectedId] || null;
+  const activeVideoUrl =
+    activeManifest?.shards?.[Math.min(activeShardIdx, Math.max(0, (activeManifest?.shards?.length ?? 1) - 1))]?.url ||
+    activeManifest?.shards?.[0]?.url ||
+    "";
+  const isModelLive = Boolean(activeManifest && activeManifest.shards?.[0]?.url);
+
+  const stopWorkers = useCallback(() => {
+    for (const w of decoderWorkersRef.current) w.terminate();
+    decoderWorkersRef.current = [];
+    inferenceWorkerRef.current?.terminate();
+    inferenceWorkerRef.current = null;
+  }, []);
+
+  const handleSelectModel = (id: "v2" | "prod") => {
+    if (id === selectedId) return;
+    stopWorkers();
+    setSelectedId(id);
+    setPhase("idle");
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setMessages([]);
+    setActiveShardIdx(0);
+    setVerifiedShards(0);
+    setCachedShards(0);
+    setFramesDecoded(0);
+    setTotalFrames(0);
+    setDecodeFps(0);
+    setRsRepairedBytes(0);
+    setLastSha256(null);
+    setDevice(null);
+    setStatusText("Ready to stream model weights from X.");
+  };
+
+  const launchModel = useCallback(async () => {
+    const m = catalogManifests[selectedId];
+    if (!m || !m.shards?.[0]?.url) {
+      setErrorMsg("This model's X video URL is not linked yet. Select Qwen3-1.7B (Live) to run now.");
+      setPhase("error");
+      return;
+    }
+
+    stopWorkers();
+    setPhase("decoding");
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setStatusText(
+      m.v === 2
+        ? "Streaming single 4K X video via WebCodecs + QC-IRA-LDPC..."
+        : "Streaming 28 X video shards via WebCodecs + WebGPU..."
+    );
+    setTotalShards(m.shards.length);
+    setVerifiedShards(0);
+    setCachedShards(0);
+    setRsRepairedBytes(0);
+    setFramesDecoded(0);
+    setTotalFrames(m.shards[0]?.frames || 0);
+
+    const manifestKey = getManifestKey(m);
+    const totalCount = m.shards.length;
+    const workerCount = m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
+    const buckets: number[][] = Array.from({ length: workerCount }, () => []);
+    for (let idx = 0; idx < totalCount; idx++) {
+      buckets[idx % workerCount].push(idx);
+    }
+
+    const doneSet = new Set<number>();
+    const cachedSet = new Set<number>();
+    const shardFrames = new Map<number, number>();
+    const shardFps = new Map<number, number>();
+    const shardRs = new Map<number, number>();
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let finishedWorkers = 0;
+        let failed = false;
+
+        for (let wi = 0; wi < workerCount; wi++) {
+          const worker = new Worker(
+            new URL("../workers/decoder.worker.ts", import.meta.url),
+            { type: "module" }
+          );
+          decoderWorkersRef.current.push(worker);
+
+          worker.onmessage = (ev: MessageEvent<DecoderWorkerOutMessage>) => {
+            if (failed) return;
+            const msg = ev.data;
+            if (msg.type === "progress") {
+              setActiveShardIdx(msg.shardIndex);
+              if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
+              if (msg.lastShardSha256) setLastSha256(msg.lastShardSha256);
+
+              shardFrames.set(msg.shardIndex, msg.framesDecoded);
+              shardFps.set(msg.shardIndex, msg.fps);
+              shardRs.set(msg.shardIndex, msg.rsCorrectedBytes);
+
+              if (msg.status === "cached") {
+                cachedSet.add(msg.shardIndex);
+                doneSet.add(msg.shardIndex);
+              } else if (msg.status === "done") {
+                doneSet.add(msg.shardIndex);
+              }
+
+              setVerifiedShards(doneSet.size);
+              setCachedShards(cachedSet.size);
+              let sumFrames = 0;
+              for (const v of shardFrames.values()) sumFrames += v;
+              setFramesDecoded(sumFrames);
+              let sumTotal = 0;
+              for (const s of m.shards) sumTotal += s.frames;
+              setTotalFrames(sumTotal);
+
+              let sumFps = 0;
+              for (const v of shardFps.values()) sumFps += v;
+              setDecodeFps(Math.round(sumFps * 10) / 10);
+
+              let sumRs = 0;
+              for (const v of shardRs.values()) sumRs += v;
+              setRsRepairedBytes(sumRs);
+
+              if (msg.status === "fetching") {
+                setStatusText(`Fetching X video ${msg.shardIndex + 1}/${totalCount} from video.twimg.com...`);
+              } else if (msg.status === "decoding") {
+                setStatusText(
+                  m.v === 2
+                    ? `Decoding 4K X video (${msg.framesDecoded.toLocaleString()} / ${msg.totalFrames.toLocaleString()} frames)...`
+                    : `Decoding X video shards (${doneSet.size}/${totalCount} verified)...`
+                );
+              } else if (msg.status === "cached") {
+                setStatusText(`Instant OPFS cache hit (${cachedSet.size}/${totalCount})...`);
+              }
+            } else if (msg.type === "complete") {
+              finishedWorkers++;
+              if (finishedWorkers === workerCount) {
+                setInstantBoot(cachedSet.size === totalCount);
+                resolve();
+              }
+            } else if (msg.type === "error") {
+              failed = true;
+              reject(new Error(msg.message));
+            }
+          };
+
+          worker.onerror = (err) => {
+            if (failed) return;
+            failed = true;
+            reject(new Error(err.message || "Decoder worker crashed"));
+          };
+
+          worker.postMessage({
+            type: "start",
+            manifest: m,
+            manifestKey,
+            shardIndices: buckets[wi],
+            saveManifest: wi === 0,
+          });
+        }
+      });
+
+      for (const w of decoderWorkersRef.current) w.terminate();
+      decoderWorkersRef.current = [];
+
+      setPhase("loading_model");
+      setStatusText(`Loading ${m.model_id} onto your WebGPU from OPFS...`);
+
+      const infWorker = new Worker(
+        new URL("../workers/inference.worker.ts", import.meta.url),
+        { type: "module" }
+      );
+      inferenceWorkerRef.current = infWorker;
+
+      infWorker.onmessage = (ev: MessageEvent) => {
+        const d = ev.data;
+        if (d.type === "status") {
+          setStatusText(d.message);
+        } else if (d.type === "warning") {
+          setWarningMsg(d.message);
+        } else if (d.type === "ready") {
+          setDevice(d.device);
+          setOpfsFilesServed(d.opfsFilesServed || 0);
+          if (d.warning) setWarningMsg(d.warning);
+          setPhase("ready");
+          setStatusText("Model ready — running 100% locally on your GPU.");
+        } else if (d.type === "token") {
+          setTokensPerSec(d.tokensPerSec || 0);
+          setMessages((prev) => {
+            const next = [...prev];
+            if (next.length > 0 && next[next.length - 1].role === "assistant") {
+              next[next.length - 1] = {
+                ...next[next.length - 1],
+                content: next[next.length - 1].content + d.chunk,
+              };
+            }
+            return next;
+          });
+        } else if (d.type === "done") {
+          setTokensPerSec(d.tokensPerSec || 0);
+          setIsGenerating(false);
+        } else if (d.type === "error") {
+          setErrorMsg(d.message);
+          setIsGenerating(false);
+          if (phase !== "ready") setPhase("error");
+        }
+      };
+
+      infWorker.postMessage({
+        type: "load",
+        manifest: m,
+        manifestKey,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setPhase("error");
+    }
+  }, [catalogManifests, phase, selectedId, stopWorkers]);
+
+  const sendMessage = useCallback(
+    (text?: string) => {
+      const content = (text ?? input).trim();
+      if (!content || isGenerating || phase !== "ready" || !inferenceWorkerRef.current) return;
+      const nextMsgs: ChatMessage[] = [
+        ...messages,
+        { role: "user", content },
+        { role: "assistant", content: "" },
+      ];
+      setMessages(nextMsgs);
+      setInput("");
+      setIsGenerating(true);
+      inferenceWorkerRef.current.postMessage({
+        type: "generate",
+        messages: nextMsgs.slice(0, -1),
+        maxNewTokens: 320,
+      });
+    },
+    [input, isGenerating, messages, phase]
+  );
+
+  const handleClearCache = async () => {
+    stopWorkers();
+    await clearAllOpfsCache();
+    setPhase("idle");
+    setMessages([]);
+    setVerifiedShards(0);
+    setCachedShards(0);
+    setInstantBoot(false);
+    setStatusText("OPFS browser cache cleared.");
+  };
+
+  const progressPct =
+    totalFrames > 0
+      ? Math.min(100, Math.round((framesDecoded / totalFrames) * 100))
+      : totalShards > 0
+      ? Math.min(100, Math.round((verifiedShards / totalShards) * 100))
+      : 0;
+
+  return (
+    <div className="min-h-screen bg-[#FAF8F4] text-[#14171F] flex flex-col">
+      {/* Compact Top Navigation Bar */}
+      <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#14171F] text-white">
+              <XMarkIcon className="h-4 w-4" />
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="font-bold tracking-tight text-base">VideoShardsLLM</span>
+              <span className="hidden sm:inline-block rounded-full bg-[#ECFDF5] border border-[#059669]/25 px-2 py-0.5 text-[11px] font-medium text-[#059669]">
+                Zero Model Servers · Local WebGPU
+              </span>
+            </div>
+          </div>
+
+          <nav className="flex items-center gap-2 text-xs font-medium">
+            <a
+              href="https://doi.org/10.5281/zenodo.25432887"
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#2563EB]/50 hover:text-[#2563EB] transition"
+            >
+              Paper (DOI)
+            </a>
+            <a
+              href="https://github.com/berkbyte/VideoShardsLLM"
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#14171F]/50 hover:text-[#14171F] transition"
+            >
+              GitHub
+            </a>
+            <a
+              href="https://x.com/besiktaspokemon"
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg bg-[#14171F] px-2.5 py-1.5 text-white hover:bg-[#2563EB] transition"
+            >
+              @besiktaspokemon
+            </a>
+          </nav>
+        </div>
+      </header>
+
+      {/* Main Single-Screen Studio */}
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-5 p-4 sm:p-6 lg:grid-cols-12">
+        {/* LEFT COLUMN: Model Picker + Live X Video Source Proof */}
+        <section className="flex flex-col gap-4 lg:col-span-5">
+          {/* Model Selector */}
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 shadow-sm">
+            <div className="mb-3 flex items-center justify-between">
+              <h1 className="text-sm font-bold uppercase tracking-wider text-[#6B7280]">
+                1. Choose AI Model Stored on X
+              </h1>
+              <span className="text-[11px] text-[#6B7280]">100% Bit-Exact SHA-256</span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5">
+              {MODEL_CATALOG.map((item) => {
+                const m = catalogManifests[item.id];
+                const live = Boolean(m && m.shards?.[0]?.url);
+                const active = selectedId === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleSelectModel(item.id)}
+                    className={`group text-left rounded-xl border p-3.5 transition ${
+                      active
+                        ? "border-[#2563EB] bg-[#EFF6FF]/60 ring-2 ring-[#2563EB]/20"
+                        : "border-[#E5E0D5] bg-[#FAF8F4]/60 hover:border-[#2563EB]/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#14171F] text-sm">{item.name}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            live
+                              ? "bg-[#ECFDF5] text-[#059669] border border-[#059669]/25"
+                              : "bg-[#FFF7ED] text-[#C2410C] border border-[#FB923C]/30"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              live ? "bg-[#059669] animate-pulse" : "bg-[#EA580C]"
+                            }`}
+                          />
+                          {live ? item.badge : "4K Upload Pending"}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-xs text-[#4B5563]">{item.specLine}</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[#6B7280]">
+                      <span className="rounded bg-white border border-[#E5E0D5] px-1.5 py-0.5 font-mono">
+                        {item.codecLabel}
+                      </span>
+                      <span className="font-medium text-[#374151]">{item.vramLabel}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* LIVE X POST & VIDEO SOURCE PROOF CARD */}
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 shadow-sm flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[#14171F] text-white">
+                  <XMarkIcon className="h-3.5 w-3.5" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-[#14171F]">
+                    Live X Video Source
+                  </div>
+                  <div className="text-[11px] text-[#6B7280]">
+                    {selectedModel.tweetHandle} · video.twimg.com
+                  </div>
+                </div>
+              </div>
+              <a
+                href={selectedModel.defaultTweetUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="rounded-lg border border-[#E5E0D5] bg-[#FAF8F4] px-2.5 py-1 text-xs font-semibold text-[#14171F] hover:border-[#2563EB] hover:text-[#2563EB] transition"
+              >
+                View Post on X ↗
+              </a>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#374151]">
+              {selectedModel.tweetSummary}
+            </p>
+
+            {/* Real X Video Preview Player */}
+            <div className="relative overflow-hidden rounded-xl border border-[#14171F]/15 bg-[#0F1117] aspect-video">
+              {activeVideoUrl ? (
+                <>
+                  <video
+                    key={activeVideoUrl}
+                    src={activeVideoUrl}
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    className="h-full w-full object-cover opacity-95"
+                  />
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 flex items-center justify-between text-[11px] text-white">
+                    <span className="inline-flex items-center gap-1.5 font-mono">
+                      <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
+                      {activeManifest?.v === 2
+                        ? "LIVE 4K X VIDEO · 3840×2160"
+                        : `LIVE X SHARD #${activeShardIdx + 1}/${activeManifest?.shards.length || 28} · 1920×1080`}
+                    </span>
+                    <span className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px]">
+                      video.twimg.com
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-[#9CA3AF]">
+                  <span className="mb-1 font-semibold text-white">
+                    Qwen3-4B 4K Video Encoded (52m · 19,008 frames)
+                  </span>
+                  <span>Awaiting live X 4K tweet link — select Qwen3-1.7B above to test live right now.</span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+              <div className="rounded-lg bg-[#FAF8F4] border border-[#E5E0D5] p-2">
+                <div className="text-[#6B7280]">Model Servers</div>
+                <div className="font-bold text-[#059669]">0 (X Only)</div>
+              </div>
+              <div className="rounded-lg bg-[#FAF8F4] border border-[#E5E0D5] p-2">
+                <div className="text-[#6B7280]">Verification</div>
+                <div className="font-bold text-[#2563EB]">SHA-256</div>
+              </div>
+              <div className="rounded-lg bg-[#FAF8F4] border border-[#E5E0D5] p-2">
+                <div className="text-[#6B7280]">Local Cache</div>
+                <div className="font-bold text-[#7C3AED]">OPFS Instant</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* RIGHT COLUMN: Launch Console -> Live Decoder -> Local WebGPU Chat */}
+        <section className="flex flex-col rounded-2xl border border-[#E5E0D5] bg-white shadow-sm overflow-hidden lg:col-span-7 min-h-[540px]">
+          {/* Console Header */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E0D5] bg-[#FAF8F4]/70 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-[#14171F]">
+                2. {selectedModel.name} — Browser GPU Runtime
+              </span>
+              {device && (
+                <span className="rounded-full bg-[#F5F3FF] border border-[#7C3AED]/25 px-2 py-0.5 text-[11px] font-semibold text-[#7C3AED]">
+                  {device.toUpperCase()}
+                </span>
+              )}
+              {tokensPerSec > 0 && phase === "ready" && (
+                <span className="rounded-full bg-[#ECFDF5] border border-[#059669]/25 px-2 py-0.5 text-[11px] font-mono font-semibold text-[#059669]">
+                  {tokensPerSec} tok/s
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {phase !== "idle" && (
+                <button
+                  type="button"
+                  onClick={handleClearCache}
+                  className="rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1 text-[11px] font-medium text-[#6B7280] hover:border-[#EF4444]/40 hover:text-[#DC2626] transition"
+                >
+                  Clear OPFS Cache
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* IDLE LAUNCH VIEW */}
+          {phase === "idle" && (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+              <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-[#2563EB]/25 bg-[#EFF6FF] px-3 py-1 text-xs font-semibold text-[#2563EB]">
+                Zero Downloads · Streams Directly From X Video → Your GPU
+              </div>
+              <h2 className="max-w-lg text-2xl font-extrabold tracking-tight text-[#14171F]">
+                Launch {selectedModel.name} straight from the X video on the left
+              </h2>
+              <p className="mt-2 max-w-md text-sm text-[#4B5563]">
+                Your browser decodes the H.264 video frames via hardware WebCodecs, repairs &amp; verifies every byte with SHA-256 into OPFS, and runs the AI locally on WebGPU.
+              </p>
+
+              <button
+                type="button"
+                disabled={!isModelLive}
+                onClick={launchModel}
+                className={`mt-6 inline-flex items-center gap-2 rounded-xl px-6 py-3.5 text-sm font-bold text-white shadow-md transition ${
+                  isModelLive
+                    ? "bg-[#2563EB] hover:bg-[#1D4ED8] active:scale-[0.99]"
+                    : "bg-[#9CA3AF] cursor-not-allowed"
+                }`}
+              >
+                {isModelLive
+                  ? `Launch ${selectedModel.name} from X Video`
+                  : "4K X Video Upload Pending — Switch to Qwen3-1.7B (Live)"}
+              </button>
+
+              {/* Compact 4-Step Pipeline Strip */}
+              <div className="mt-8 grid w-full max-w-xl grid-cols-2 gap-2 sm:grid-cols-4 text-left text-[11px]">
+                {[
+                  { n: "01", t: "X Video CDN", d: "video.twimg.com" },
+                  { n: "02", t: "WebCodecs", d: "Hardware H.264" },
+                  { n: "03", t: "FEC + SHA-256", d: "Bit-exact repair" },
+                  { n: "04", t: "WebGPU Chat", d: "Local OPFS boot" },
+                ].map((s) => (
+                  <div key={s.n} className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] p-2.5">
+                    <div className="font-mono text-[10px] font-bold text-[#2563EB]">{s.n}</div>
+                    <div className="font-bold text-[#14171F]">{s.t}</div>
+                    <div className="text-[#6B7280]">{s.d}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* DECODING / LOADING VIEW */}
+          {(phase === "decoding" || phase === "loading_model" || phase === "fetching_manifest") && (
+            <div className="flex flex-1 flex-col items-center justify-center p-6">
+              <div className="w-full max-w-lg rounded-2xl border border-[#E5E0D5] bg-[#FAF8F4] p-5">
+                <div className="flex items-center justify-between text-xs font-semibold">
+                  <span className="text-[#2563EB]">{statusText}</span>
+                  <span className="font-mono text-[#14171F]">{progressPct}%</span>
+                </div>
+                <div className="mt-2.5 h-3 w-full overflow-hidden rounded-full bg-[#E5E0D5]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#2563EB] to-[#059669] transition-all duration-300"
+                    style={{ width: `${Math.max(4, progressPct)}%` }}
+                  />
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+                  <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
+                    <div className="text-[10px] text-[#6B7280]">Verified Shards</div>
+                    <div className="font-mono font-bold">
+                      {verifiedShards}/{totalShards || 1}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
+                    <div className="text-[10px] text-[#6B7280]">Decode Speed</div>
+                    <div className="font-mono font-bold text-[#059669]">
+                      {decodeFps > 0 ? `${decodeFps} fps` : instantBoot ? "OPFS" : "..."}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
+                    <div className="text-[10px] text-[#6B7280]">FEC Repaired</div>
+                    <div className="font-mono font-bold">{rsRepairedBytes.toLocaleString()} B</div>
+                  </div>
+                  <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
+                    <div className="text-[10px] text-[#6B7280]">Backend</div>
+                    <div className="font-mono font-bold uppercase text-[#7C3AED]">
+                      {decodeBackend || (activeManifest?.v === 2 ? "QC-LDPC" : "WebGPU")}
+                    </div>
+                  </div>
+                </div>
+
+                {lastSha256 && (
+                  <div className="mt-3 truncate rounded-lg bg-white border border-[#059669]/25 px-3 py-1.5 font-mono text-[11px] text-[#059669]">
+                    ✓ SHA-256 verified: {lastSha256}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ERROR VIEW */}
+          {phase === "error" && (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+              <div className="max-w-md rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2] p-5">
+                <div className="text-sm font-bold text-[#B91C1C]">Runtime Error</div>
+                <p className="mt-1.5 text-xs text-[#7F1D1D] break-words">{errorMsg}</p>
+                <button
+                  type="button"
+                  onClick={() => setPhase("idle")}
+                  className="mt-4 rounded-lg bg-[#14171F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#2563EB]"
+                >
+                  Back to Model Selector
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* READY CHAT VIEW */}
+          {phase === "ready" && (
+            <div className="flex flex-1 flex-col overflow-hidden">
+              {warningMsg && (
+                <div className="border-b border-[#FDE68A] bg-[#FFFBEB] px-4 py-2 text-xs text-[#92400E]">
+                  {warningMsg}
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                {messages.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center py-8">
+                    <div className="mb-2 rounded-full bg-[#ECFDF5] border border-[#059669]/25 px-3 py-1 text-xs font-semibold text-[#059669]">
+                      ✓ {opfsFilesServed} model files served from OPFS · 0 Hugging Face requests
+                    </div>
+                    <p className="text-sm font-semibold text-[#14171F]">
+                      {selectedModel.name} is live on your {device?.toUpperCase()}!
+                    </p>
+                    <div className="mt-4 flex flex-wrap justify-center gap-2">
+                      {STARTER_PROMPTS.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => sendMessage(p)}
+                          className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] px-3 py-2 text-xs text-[#374151] hover:border-[#2563EB] hover:text-[#2563EB] transition"
+                        >
+                          {p}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  messages.map((m, i) => (
+                    <div
+                      key={i}
+                      className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
+                    >
+                      <div
+                        className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                          m.role === "user"
+                            ? "bg-[#2563EB] text-white"
+                            : "border border-[#E5E0D5] bg-[#FAF8F4] text-[#14171F]"
+                        }`}
+                      >
+                        {m.content || (isGenerating && i === messages.length - 1 ? "…" : "")}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendMessage();
+                }}
+                className="border-t border-[#E5E0D5] bg-[#FAF8F4]/70 p-3 flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder={`Ask ${selectedModel.name} anything (100% local on your GPU)...`}
+                  disabled={isGenerating}
+                  className="flex-1 rounded-xl border border-[#E5E0D5] bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#2563EB]"
+                />
+                <button
+                  type="submit"
+                  disabled={isGenerating || !input.trim()}
+                  className="rounded-xl bg-[#2563EB] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#1D4ED8] disabled:opacity-50 transition"
+                >
+                  {isGenerating ? "…" : "Send"}
+                </button>
+              </form>
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
