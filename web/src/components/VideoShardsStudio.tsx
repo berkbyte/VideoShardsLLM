@@ -414,12 +414,12 @@ export function VideoShardsStudio() {
 
           <nav className="flex items-center gap-2 text-xs font-medium">
             <a
-              href="https://doi.org/10.5281/zenodo.25432887"
+              href="https://www.alphaxiv.org/abs/2612.videoshardsllm"
               target="_blank"
               rel="noreferrer"
               className="rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#2563EB]/50 hover:text-[#2563EB] transition"
             >
-              Paper (DOI)
+              Paper (alphaXiv)
             </a>
             <a
               href="https://github.com/berkbyte/VideoShardsLLM"

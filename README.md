@@ -4,7 +4,7 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25432887.svg)](https://doi.org/10.5281/zenodo.25432887)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-videoshardsllm.pages.dev-2563EB?style=flat-square)](https://videoshardsllm.pages.dev)
-[![Paper](https://img.shields.io/badge/Paper-Markdown%20%7C%20LaTeX-FF5A36?style=flat-square)](./paper/VideoShardsLLM_Paper.md)
+[![Paper](https://img.shields.io/badge/Paper-alphaXiv-FF5A36?style=flat-square)](https://www.alphaxiv.org/abs/2612.videoshardsllm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 [![Creator](https://img.shields.io/badge/X-@besiktaspokemon-12141A?style=flat-square)](https://x.com/besiktaspokemon)
 
