@@ -33,7 +33,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     specLine: "4B params · q4f16 · 1 Single 52m 4K X Video · 19,008 frames",
     vramLabel: "~3.5 GB VRAM",
     manifestUrl: "/v2/manifest.json",
-    defaultTweetUrl: "https://x.com/besiktaspokemon",
+    defaultTweetUrl: "https://x.com/besiktaspokemon/status/2135162400349262301",
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Entire 4-billion-parameter Qwen3-4B-Instruct stored inside ONE 52-minute 4K X video (3840×2160 @ 6 fps, 25× fewer frames than v1).",
@@ -139,10 +139,10 @@ export function VideoShardsStudio() {
 
   const selectedModel = MODEL_CATALOG.find((m) => m.id === selectedId) || MODEL_CATALOG[1];
   const activeManifest = catalogManifests[selectedId] || null;
-  const activeVideoUrl =
-    activeManifest?.shards?.[Math.min(activeShardIdx, Math.max(0, (activeManifest?.shards?.length ?? 1) - 1))]?.url ||
-    activeManifest?.shards?.[0]?.url ||
-    "";
+  const activeShard =
+    activeManifest?.shards?.[Math.min(activeShardIdx, Math.max(0, (activeManifest?.shards?.length ?? 1) - 1))] ||
+    activeManifest?.shards?.[0];
+  const activeVideoUrl = activeShard?.preview_url || activeShard?.url || "";
   const isModelLive = Boolean(activeManifest && activeManifest.shards?.[0]?.url);
 
   const stopWorkers = useCallback(() => {

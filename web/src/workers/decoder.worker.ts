@@ -389,12 +389,6 @@ async function decodeV2ShardToOpfs(
     cachedShards: cachedSoFar,
   });
 
-  const resp = await fetch(shard.url, { mode: "cors" });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch v2 shard ${shard.id}: HTTP ${resp.status}`);
-  }
-  const mp4ArrayBuffer = await resp.arrayBuffer();
-
   const warmupFrames = manifest.codec.warmup ?? V2_WARMUP_FRAMES;
   const sbFrames = manifest.codec.sb_frames ?? V2_SB_FRAMES;
   const ldpcNb = manifest.codec.ldpc_nb ?? 128;
@@ -586,76 +580,182 @@ async function decodeV2ShardToOpfs(
   };
 
   try {
+    const fetchWithRetry = async (url: string, retries = 3): Promise<ArrayBuffer> => {
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < retries; attempt++) {
+        try {
+          const r = await fetch(url, { mode: "cors" });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return await r.arrayBuffer();
+        } catch (err) {
+          lastErr = err;
+          if (attempt + 1 < retries) {
+            await new Promise((res) => setTimeout(res, 500 * (attempt + 1)));
+          }
+        }
+      }
+      throw new Error(`Failed to fetch ${url}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+    };
+
+    const resolveUpstreamUrl = (rawShardUrl: string): { isProxied: boolean; upstream: string } => {
+      try {
+        const parsed = new URL(rawShardUrl, self.location.origin);
+        const proxied = parsed.searchParams.get("url");
+        if (proxied) return { isProxied: true, upstream: proxied };
+        return { isProxied: false, upstream: parsed.toString() };
+      } catch {
+        return { isProxied: false, upstream: rawShardUrl };
+      }
+    };
+
+    const { isProxied, upstream } = resolveUpstreamUrl(shard.url);
+    const isHls = upstream.includes(".m3u8");
+
     const mp4boxFile = MP4Box.createFile();
-    const chunks: EncodedVideoChunk[] = [];
     let decoderConfig: VideoDecoderConfig | null = null;
+    let totalSamplesExtracted = 0;
+    let pendingChunks: EncodedVideoChunk[] = [];
 
-    await new Promise<void>((resolve, reject) => {
-      mp4boxFile.onError = (e: string) => reject(new Error(`MP4Box error: ${e}`));
-      mp4boxFile.onReady = (info: MP4Box.Movie) => {
-        const videoTrack = info.videoTracks[0];
-        if (!videoTrack) {
-          reject(new Error("No video track found in v2-4K MP4"));
-          return;
-        }
-        const desc = extractAvcDescription(mp4boxFile, videoTrack.id);
-        decoderConfig = {
-          codec: videoTrack.codec,
-          codedWidth: videoTrack.track_width || manifest.codec.w,
-          codedHeight: videoTrack.track_height || manifest.codec.h,
-          description: desc,
-          hardwareAcceleration: "prefer-hardware",
-        };
-        mp4boxFile.setExtractionOptions(videoTrack.id, null, { nbSamples: 1000 });
-        mp4boxFile.start();
+    mp4boxFile.onError = (e: string) => {
+      if (!decodeError) decodeError = new Error(`MP4Box error: ${e}`);
+    };
+    mp4boxFile.onReady = (info: MP4Box.Movie) => {
+      const videoTrack = info.videoTracks[0];
+      if (!videoTrack) {
+        decodeError = new Error("No video track found in v2-4K stream");
+        return;
+      }
+      const desc = extractAvcDescription(mp4boxFile, videoTrack.id);
+      decoderConfig = {
+        codec: videoTrack.codec,
+        codedWidth: videoTrack.track_width || manifest.codec.w,
+        codedHeight: videoTrack.track_height || manifest.codec.h,
+        description: desc,
+        hardwareAcceleration: "prefer-hardware",
       };
-      mp4boxFile.onSamples = (_id: number, _user: unknown, samples: MP4Box.Sample[]) => {
-        for (const s of samples) {
-          chunks.push(
-            new EncodedVideoChunk({
-              type: s.is_sync ? "key" : "delta",
-              timestamp: Math.round((s.cts * 1_000_000) / s.timescale),
-              duration: Math.round((s.duration * 1_000_000) / s.timescale),
-              data: s.data,
-            })
-          );
+      mp4boxFile.setExtractionOptions(videoTrack.id, null, { nbSamples: 64 });
+      mp4boxFile.start();
+    };
+    mp4boxFile.onSamples = (_id: number, _user: unknown, samples: MP4Box.Sample[]) => {
+      for (const s of samples) {
+        if (!s.data) continue;
+        pendingChunks.push(
+          new EncodedVideoChunk({
+            type: s.is_sync ? "key" : "delta",
+            timestamp: Math.round((s.cts * 1_000_000) / s.timescale),
+            duration: Math.round((s.duration * 1_000_000) / s.timescale),
+            data: s.data,
+          })
+        );
+      }
+      totalSamplesExtracted += samples.length;
+      if (samples.length > 0) {
+        mp4boxFile.releaseUsedSamples(_id, totalSamplesExtracted);
+      }
+    };
+
+    const ensureDecoderConfigured = () => {
+      if (!videoDecoder) {
+        if (!decoderConfig) throw new Error("Failed to extract v2-4K VideoDecoderConfig");
+        videoDecoder = new VideoDecoder({
+          output: handleFrame,
+          error: (err) => {
+            decodeError = err instanceof Error ? err : new Error(String(err));
+          },
+        });
+        videoDecoder.configure(decoderConfig);
+      }
+    };
+
+    const drainPendingChunks = async () => {
+      ensureDecoderConfigured();
+      const batch = pendingChunks;
+      pendingChunks = [];
+      for (const chunk of batch) {
+        if (decodeError) throw decodeError;
+        while (videoDecoder!.decodeQueueSize > 8 || pendingFrames > 4) {
+          await new Promise<void>((r) => {
+            pendingResolve = r;
+            setTimeout(r, 10);
+          });
         }
-        if (samples.length > 0) {
-          mp4boxFile.releaseUsedSamples(_id, chunks.length);
-        }
+        if (decodeError) throw decodeError;
+        videoDecoder!.decode(chunk);
+      }
+    };
+
+    if (isHls) {
+      const m3u8Resp = await fetch(shard.url, { mode: "cors" });
+      if (!m3u8Resp.ok) {
+        throw new Error(`Failed to fetch v2 HLS playlist: HTTP ${m3u8Resp.status}`);
+      }
+      const m3u8Text = await m3u8Resp.text();
+      const wrapUrl = (relOrAbs: string) => {
+        const abs = new URL(relOrAbs, upstream).toString();
+        return isProxied ? `/proxy?url=${encodeURIComponent(abs)}` : abs;
       };
 
+      let initUrl: string | null = null;
+      const segUrls: string[] = [];
+      for (const rawLine of m3u8Text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith("#EXT-X-MAP:")) {
+          const m = line.match(/URI="([^"]+)"/);
+          if (m) initUrl = wrapUrl(m[1]);
+        } else if (!line.startsWith("#")) {
+          segUrls.push(wrapUrl(line));
+        }
+      }
+      if (!initUrl || segUrls.length === 0) {
+        throw new Error("Invalid v2 HLS fMP4 playlist (missing EXT-X-MAP or segments)");
+      }
+
+      let fileOffset = 0;
+      const initBuf = (await fetchWithRetry(initUrl)) as MP4Box.MP4BoxBuffer;
+      initBuf.fileStart = fileOffset;
+      fileOffset += initBuf.byteLength;
+      mp4boxFile.appendBuffer(initBuf);
+      if (decodeError) throw decodeError;
+      ensureDecoderConfigured();
+
+      // Stream 3-second fMP4 (.m4s) segments with 2-segment lookahead prefetch
+      const PREFETCH = 2;
+      const inflight = new Map<number, Promise<ArrayBuffer>>();
+      const startFetch = (idx: number) => {
+        if (idx < segUrls.length && !inflight.has(idx)) {
+          inflight.set(idx, fetchWithRetry(segUrls[idx]));
+        }
+      };
+      for (let p = 0; p < Math.min(PREFETCH, segUrls.length); p++) startFetch(p);
+
+      for (let sIdx = 0; sIdx < segUrls.length; sIdx++) {
+        if (decodeError) throw decodeError;
+        if (vs2zReceived >= vs2zExpected) break;
+        startFetch(sIdx + PREFETCH);
+        const segPromise = inflight.get(sIdx)!;
+        inflight.delete(sIdx);
+        const segBuf = (await segPromise) as MP4Box.MP4BoxBuffer;
+        segBuf.fileStart = fileOffset;
+        fileOffset += segBuf.byteLength;
+        mp4boxFile.appendBuffer(segBuf);
+        mp4boxFile.flush();
+        await drainPendingChunks();
+      }
+    } else {
+      const mp4ArrayBuffer = await fetchWithRetry(shard.url);
       const buf = mp4ArrayBuffer as MP4Box.MP4BoxBuffer;
       buf.fileStart = 0;
       mp4boxFile.appendBuffer(buf);
       mp4boxFile.flush();
-      resolve();
-    });
-
-    if (!decoderConfig) throw new Error("Failed to extract v2-4K VideoDecoderConfig");
-
-    videoDecoder = new VideoDecoder({
-      output: handleFrame,
-      error: (err) => {
-        decodeError = err instanceof Error ? err : new Error(String(err));
-      },
-    });
-    videoDecoder.configure(decoderConfig);
-
-    for (const chunk of chunks) {
-      if (decodeError) throw decodeError;
-      while (videoDecoder.decodeQueueSize > 8 || pendingFrames > 4) {
-        await new Promise<void>((r) => {
-          pendingResolve = r;
-          setTimeout(r, 10);
-        });
-      }
-      videoDecoder.decode(chunk);
+      await drainPendingChunks();
     }
 
-    await videoDecoder.flush();
-    await frameQueue;
-    videoDecoder.close();
+    if (videoDecoder) {
+      await videoDecoder.flush();
+      await frameQueue;
+      videoDecoder.close();
+    }
     if (decodeError) throw decodeError;
   } finally {
     await writer.close();

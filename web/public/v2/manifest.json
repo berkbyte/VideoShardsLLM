@@ -81,7 +81,8 @@
       "frames": 19008,
       "duration_min": 52.8,
       "video": "qwen3_4b_4k.mp4",
-      "url": ""
+      "url": "/proxy?url=https%3A%2F%2Fvideo.twimg.com%2Famplify_video%2F2135140023645138944%2Fpl%2Favc1%2F3840x2160%2FYCOED6ihN7NCwqXY.m3u8",
+      "preview_url": "/proxy?url=https%3A%2F%2Fvideo.twimg.com%2Famplify_video%2F2135140023645138944%2Fvid%2Favc1%2F1920x1080%2FrfqTbWu6RLGff337.mp4%3Ftag%3D29"
     }
   ]
 }

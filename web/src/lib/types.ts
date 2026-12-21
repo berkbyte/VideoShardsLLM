@@ -31,6 +31,7 @@ export interface ManifestShardEntry {
   frames: number;
   video: string;
   url: string;
+  preview_url?: string;
   superblocks?: number;
   duration_min?: number;
 }
