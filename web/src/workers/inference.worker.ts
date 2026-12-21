@@ -82,12 +82,16 @@ self.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
 async function detectWebGpu(): Promise<{
   supported: boolean;
   hasF16?: boolean;
+  gpuName?: string;
+  isIntegrated?: boolean;
   reason?: string;
 }> {
   const nav = self.navigator as Navigator & {
     gpu?: {
       requestAdapter: (opts?: { powerPreference?: string }) => Promise<{
         features?: Set<string>;
+        info?: { vendor?: string; architecture?: string; description?: string; device?: string };
+        requestAdapterInfo?: () => Promise<{ vendor?: string; architecture?: string; description?: string; device?: string }>;
       } | null>;
     };
   };
@@ -109,7 +113,28 @@ async function detectWebGpu(): Promise<{
       };
     }
     const hasF16 = Boolean(adapter.features && adapter.features.has("shader-f16"));
-    return { supported: true, hasF16 };
+    let info = adapter.info;
+    if (!info && typeof adapter.requestAdapterInfo === "function") {
+      try {
+        info = await adapter.requestAdapterInfo();
+      } catch {
+        // ignore
+      }
+    }
+    const rawName = [info?.description, info?.vendor, info?.architecture]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+    const gpuName = info?.description || rawName || "WebGPU Adapter";
+    const lower = rawName.toLowerCase();
+    const isIntegrated =
+      lower.includes("intel") ||
+      lower.includes("uhd") ||
+      lower.includes("iris") ||
+      lower.includes("swiftshader") ||
+      lower.includes("microsoft basic") ||
+      (lower.includes("amd") && lower.includes("radeon(tm) graphics"));
+    return { supported: true, hasF16, gpuName, isIntegrated };
   } catch (err) {
     return {
       supported: false,
@@ -126,9 +151,15 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   env.allowLocalModels = false;
   env.allowRemoteModels = true;
   env.useBrowserCache = false;
-  // Reduce WASM linear-memory pressure for large single-file 1.4GB+ ONNX models (e.g. Qwen3-1.7B)
+  // Reduce WASM linear-memory pressure & force discrete GPU preference in ONNX Runtime WebGPU!
   if (env.backends?.onnx?.wasm) {
     env.backends.onnx.wasm.numThreads = 1;
+  }
+  const onnxBackend = env.backends?.onnx as Record<string, unknown> | undefined;
+  if (onnxBackend) {
+    const webgpuCfg = (onnxBackend.webgpu as Record<string, unknown> | undefined) ?? {};
+    webgpuCfg.powerPreference = "high-performance";
+    onnxBackend.webgpu = webgpuCfg;
   }
 
   self.postMessage({
@@ -187,6 +218,8 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   self.postMessage({
     type: "ready",
     device: activeDevice,
+    gpuName: gpuCheck.gpuName,
+    isIntegrated: gpuCheck.isIntegrated,
     warning,
     opfsFilesServed,
     modelId: manifest.model_id,

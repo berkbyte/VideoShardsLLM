@@ -81,6 +81,8 @@ export function VideoShardsStudio() {
   const [instantBoot, setInstantBoot] = useState(false);
 
   const [device, setDevice] = useState<"webgpu" | "wasm" | null>(null);
+  const [gpuName, setGpuName] = useState<string | null>(null);
+  const [isIntegratedGpu, setIsIntegratedGpu] = useState(false);
   const [opfsFilesServed, setOpfsFilesServed] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -315,6 +317,8 @@ export function VideoShardsStudio() {
           setWarningMsg(d.message);
         } else if (d.type === "ready") {
           setDevice(d.device);
+          setGpuName(d.gpuName || null);
+          setIsIntegratedGpu(Boolean(d.isIntegrated));
           setOpfsFilesServed(d.opfsFilesServed || 0);
           if (d.warning) setWarningMsg(d.warning);
           setPhase("ready");
@@ -589,8 +593,8 @@ export function VideoShardsStudio() {
                 2. {selectedModel.name} — Browser GPU Runtime
               </span>
               {device && (
-                <span className="rounded-full bg-[#F5F3FF] border border-[#7C3AED]/25 px-2 py-0.5 text-[11px] font-semibold text-[#7C3AED]">
-                  {device.toUpperCase()}
+                <span className="rounded-full bg-[#F5F3FF] border border-[#7C3AED]/25 px-2 py-0.5 text-[11px] font-semibold text-[#7C3AED] max-w-[220px] truncate">
+                  {device === "webgpu" && gpuName ? `WebGPU · ${gpuName}` : device.toUpperCase()}
                 </span>
               )}
               {tokensPerSec > 0 && phase === "ready" && (
@@ -731,6 +735,12 @@ export function VideoShardsStudio() {
               {warningMsg && (
                 <div className="border-b border-[#FDE68A] bg-[#FFFBEB] px-4 py-2 text-xs text-[#92400E]">
                   {warningMsg}
+                </div>
+              )}
+              {device === "webgpu" && isIntegratedGpu && (
+                <div className="border-b border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2 text-[11px] text-[#1E40AF]">
+                  Running on integrated GPU ({gpuName || "iGPU"}). On a dual-GPU Windows laptop, set Chrome/Edge to{" "}
+                  <strong>High Performance</strong> in <em>Windows Settings → System → Display → Graphics</em> to unlock your discrete GPU (4–5× faster tok/s).
                 </div>
               )}
 
