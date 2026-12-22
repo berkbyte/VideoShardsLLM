@@ -197,17 +197,15 @@ fn computeLlrs(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 function buildLdpcWgsl(nb: number, kb: number, mb: number, eb: number): string {
-  const qrHalf = BATCH_SIZE * eb * 64;
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> sbLlrs: array<f32>;
 @group(0) @binding(1) var<storage, read> graphData: array<u32>;
 @group(0) @binding(2) var<storage, read> cwBaseOffsets: array<u32>;
-@group(0) @binding(3) var<storage, read_write> qrBuf: array<f32>; // [0..QR_HALF-1]=q, [QR_HALF..]=r
-@group(0) @binding(4) var<storage, read_write> llrBuf: array<f32>;
-@group(0) @binding(5) var<storage, read_write> postBuf: array<f32>;
-@group(0) @binding(6) var<storage, read_write> outWords: array<u32>;
-@group(0) @binding(7) var<storage, read_write> outConverged: array<u32>;
-@group(0) @binding(8) var<uniform> batchMeta: vec4<u32>; // x=startCw, y=countCw, z=maxIter
+@group(0) @binding(3) var<storage, read_write> rBuf: array<f32>;
+@group(0) @binding(4) var<storage, read_write> postBuf: array<f32>;
+@group(0) @binding(5) var<storage, read_write> outWords: array<u32>;
+@group(0) @binding(6) var<storage, read_write> outConverged: array<u32>;
+@group(0) @binding(7) var<uniform> batchMeta: vec4<u32>; // x=startCw, y=countCw, z=maxIter
 
 const NB: u32 = ${nb}u;
 const KB: u32 = ${kb}u;
@@ -217,25 +215,16 @@ const Z: u32 = 64u;
 const Z_MASK: u32 = 63u;
 const N_BITS: u32 = ${nb * 64}u;
 const K_WORDS: u32 = ${(kb * 64) / 32}u; // 176 u32 words = 704 bytes
-const QR_HALF: u32 = ${qrHalf}u;
 const SB_MOD: u32 = ${V2_SB_RAW_BITS}u;
 const STRIDE: u32 = ${V2_INTERLEAVE_STRIDE}u;
 const STRIDE_128: u32 = ${STRIDE_128_MOD}u;
 const ALPHA: f32 = 0.75;
 
 // Graph layout packed in graphData:
-// [0 .. EB-1]                 ebV
-// [EB .. 2*EB-1]              ebS
-// [2*EB .. 2*EB+MB]           cOffsets (MB+1)
-// [2*EB+MB+1 .. 3*EB+MB]      cEdges (EB)
-// [3*EB+MB+1 .. 3*EB+MB+NB+1] vOffsets (NB+1)
-// [3*EB+MB+NB+2 .. 4*EB+MB+NB+1] vEdges (EB)
 const OFF_EBV: u32 = 0u;
 const OFF_EBS: u32 = ${eb}u;
 const OFF_COFF: u32 = ${2 * eb}u;
 const OFF_CEDGE: u32 = ${2 * eb + mb + 1}u;
-const OFF_VOFF: u32 = ${3 * eb + mb + 1}u;
-const OFF_VEDGE: u32 = ${3 * eb + mb + nb + 2}u;
 
 var<workgroup> wgErr: atomic<u32>;
 var<workgroup> wgDone: u32;
@@ -263,15 +252,13 @@ fn decodeBatch(
   let baseOff = cwBaseOffsets[cwIdx];
   let maxIter = batchMeta.z;
 
-  let qBaseCw = localCw * EB * Z;
+  let rBaseCw = localCw * EB * Z;
   let postBaseCw = localCw * N_BITS;
 
-  // 0) Load channel LLRs ONCE into sequential llrBuf & postBuf + instant Iteration-0 syndrome check
+  // 0) Load channel LLRs into postBuf + instant Iteration-0 syndrome check
   for (var v: u32 = 0u; v < NB; v = v + 1u) {
     let b = v * Z + z;
-    let lv = deinterleaveLlr(baseOff, b);
-    llrBuf[postBaseCw + b] = lv;
-    postBuf[postBaseCw + b] = lv;
+    postBuf[postBaseCw + b] = deinterleaveLlr(baseOff, b);
   }
   if (z == 0u) {
     atomicStore(&wgErr, 0u);
@@ -305,16 +292,14 @@ fn decodeBatch(
   var converged: u32 = initConverged;
 
   if (initConverged == 0u) {
-    // Initialize q in check-lane alignment
+    // Zero-init rBuf for Layered Normalized Min-Sum (no qBuf, no llrBuf, 2x faster convergence!)
     for (var e: u32 = 0u; e < EB; e = e + 1u) {
-      let v = graphData[OFF_EBV + e];
-      let s = graphData[OFF_EBS + e];
-      qrBuf[qBaseCw + e * Z + z] = llrBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)];
+      rBuf[rBaseCw + e * Z + z] = 0.0;
     }
     workgroupBarrier();
 
     for (var iter: u32 = 0u; iter < maxIter; iter = iter + 1u) {
-      // 1) Check-node update (independent per lane z)
+      // Layered check-block schedule: each layer updates post in-place!
       for (var m: u32 = 0u; m < MB; m = m + 1u) {
         let start = graphData[OFF_COFF + m];
         let end = graphData[OFF_COFF + m + 1u];
@@ -325,9 +310,11 @@ fn decodeBatch(
 
         for (var p: u32 = start; p < end; p = p + 1u) {
           let eIdx = graphData[OFF_CEDGE + p];
-          let val = qrBuf[qBaseCw + eIdx * Z + z];
-          let av = abs(val);
-          if (val < 0.0) { signProd = -signProd; }
+          let v = graphData[OFF_EBV + eIdx];
+          let s = graphData[OFF_EBS + eIdx];
+          let qVal = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)] - rBuf[rBaseCw + eIdx * Z + z];
+          let av = abs(qVal);
+          if (qVal < 0.0) { signProd = -signProd; }
           if (av < min1) {
             min2 = min1;
             min1 = av;
@@ -338,34 +325,29 @@ fn decodeBatch(
         }
         let aMin1 = ALPHA * min1;
         let aMin2 = ALPHA * min2;
+
         for (var p: u32 = start; p < end; p = p + 1u) {
           let eIdx = graphData[OFF_CEDGE + p];
-          let val = qrBuf[qBaseCw + eIdx * Z + z];
-          let sgn = select(signProd, -signProd, val < 0.0);
-          qrBuf[QR_HALF + qBaseCw + eIdx * Z + z] = sgn * select(aMin1, aMin2, p == idx1);
-        }
-      }
-      workgroupBarrier();
-
-      // 2) Variable-node update (reads sequential cached llrBuf!)
-      for (var v: u32 = 0u; v < NB; v = v + 1u) {
-        let start = graphData[OFF_VOFF + v];
-        let end = graphData[OFF_VOFF + v + 1u];
-        let b = v * Z + z;
-        var sum: f32 = llrBuf[postBaseCw + b];
-        for (var p: u32 = start; p < end; p = p + 1u) {
-          let eIdx = graphData[OFF_VEDGE + p];
+          let v = graphData[OFF_EBV + eIdx];
           let s = graphData[OFF_EBS + eIdx];
-          sum += qrBuf[QR_HALF + qBaseCw + eIdx * Z + ((z + s) & Z_MASK)];
+          let pIdx = postBaseCw + v * Z + ((z - s) & Z_MASK);
+          let rIdx = rBaseCw + eIdx * Z + z;
+          let rOld = rBuf[rIdx];
+          let qVal = postBuf[pIdx] - rOld;
+          let sgn = select(signProd, -signProd, qVal < 0.0);
+          let rNew = clamp(sgn * select(aMin1, aMin2, p == idx1), -25.0, 25.0);
+          rBuf[rIdx] = rNew;
+          postBuf[pIdx] = clamp(qVal + rNew, -64.0, 64.0);
         }
-        postBuf[postBaseCw + b] = sum;
+        workgroupBarrier();
       }
+
       if (z == 0u) {
         atomicStore(&wgErr, 0u);
       }
       workgroupBarrier();
 
-      // 3) Syndrome check
+      // Syndrome check
       var sFail: u32 = 0u;
       for (var m: u32 = 0u; m < MB; m = m + 1u) {
         let start = graphData[OFF_COFF + m];
@@ -393,20 +375,10 @@ fn decodeBatch(
         converged = 1u;
         break;
       }
-
-      // 4) Update q = post - r
-      for (var e: u32 = 0u; e < EB; e = e + 1u) {
-        let v = graphData[OFF_EBV + e];
-        let s = graphData[OFF_EBS + e];
-        let idx = qBaseCw + e * Z + z;
-        qrBuf[idx] = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)] - qrBuf[QR_HALF + idx];
-      }
-      workgroupBarrier();
     }
   }
 
   // Pack K = KB * 64 bits -> K_WORDS (176) u32 words (little-endian bytes, MSB-first bits)
-  // Thread z handles word indices z, z+64, z+128
   let outBase = cwIdx * K_WORDS;
   for (var w: u32 = z; w < K_WORDS; w = w + 64u) {
     var wordVal: u32 = 0u;
@@ -674,8 +646,8 @@ export class WebGpuV2Decoder {
     device.queue.writeBuffer(this.cwBaseOffsetsBuf, 0, cwBaseOffsets);
 
     const qrBytes = BATCH_SIZE * eb * Z * 4;
-    this.qBuf = device.createBuffer({ size: qrBytes * 2, usage: GPU_USAGE.STORAGE }); // packed q + r
-    this.rBuf = device.createBuffer({ size: BATCH_SIZE * nb * Z * 4, usage: GPU_USAGE.STORAGE }); // cached llrBuf
+    this.qBuf = device.createBuffer({ size: qrBytes, usage: GPU_USAGE.STORAGE }); // rBuf (only 1 buffer needed for Layered BP!)
+    this.rBuf = null;
     this.postBuf = device.createBuffer({
       size: BATCH_SIZE * nb * Z * 4,
       usage: GPU_USAGE.STORAGE,
@@ -722,11 +694,10 @@ export class WebGpuV2Decoder {
         { binding: 1, resource: { buffer: this.graphBuf } },
         { binding: 2, resource: { buffer: this.cwBaseOffsetsBuf } },
         { binding: 3, resource: { buffer: this.qBuf } },
-        { binding: 4, resource: { buffer: this.rBuf } },
-        { binding: 5, resource: { buffer: this.postBuf } },
-        { binding: 6, resource: { buffer: this.outWordsBuf } },
-        { binding: 7, resource: { buffer: this.outConvergedBuf } },
-        { binding: 8, resource: { buffer: this.batchMetaBuf } },
+        { binding: 4, resource: { buffer: this.postBuf } },
+        { binding: 5, resource: { buffer: this.outWordsBuf } },
+        { binding: 6, resource: { buffer: this.outConvergedBuf } },
+        { binding: 7, resource: { buffer: this.batchMetaBuf } },
       ],
     });
 

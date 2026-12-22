@@ -543,7 +543,7 @@ async function decodeV2ShardToOpfs(
     const tLdpc0 = performance.now();
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
-      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 20);
+      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 12);
     } else if (qc && sbLlrs && cwLlr) {
       rsHasErr.fill(1);
       for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
