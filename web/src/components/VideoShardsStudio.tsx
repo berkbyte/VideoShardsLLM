@@ -22,6 +22,7 @@ interface ModelCatalogItem {
   defaultTweetUrl: string;
   tweetHandle: string;
   tweetSummary: string;
+  previewGif: string;
 }
 
 const MODEL_CATALOG: ModelCatalogItem[] = [
@@ -37,6 +38,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Entire 4-billion-parameter Qwen3-4B-Instruct stored inside ONE 52-minute 4K X video (3840×2160 @ 6 fps, 25× fewer frames than v1).",
+    previewGif: "/previews/v2-4k.gif",
   },
   {
     id: "prod",
@@ -50,6 +52,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Entire 1.7-billion-parameter Qwen3-1.7B stored across 28 1080p H.264 X video replies — 100% bit-exact SHA-256 recovery.",
+    previewGif: "/previews/v1-1080p.gif",
   },
 ];
 
@@ -140,10 +143,6 @@ export function VideoShardsStudio() {
 
   const selectedModel = MODEL_CATALOG.find((m) => m.id === selectedId) || MODEL_CATALOG[1];
   const activeManifest = catalogManifests[selectedId] || null;
-  const activeShard =
-    activeManifest?.shards?.[Math.min(activeShardIdx, Math.max(0, (activeManifest?.shards?.length ?? 1) - 1))] ||
-    activeManifest?.shards?.[0];
-  const activeVideoUrl = activeShard?.preview_url || activeShard?.url || "";
   const isModelLive = Boolean(activeManifest && activeManifest.shards?.[0]?.url);
 
   const stopWorkers = useCallback(() => {
@@ -459,6 +458,12 @@ export function VideoShardsStudio() {
 
           <nav className="flex items-center gap-2 text-xs font-medium">
             <a
+              href="/gallery"
+              className="rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#7C3AED]/50 hover:text-[#7C3AED] transition"
+            >
+              Static Gallery
+            </a>
+            <a
               href="https://www.alphaxiv.org/abs/2612.videoshardsllm"
               target="_blank"
               rel="noreferrer"
@@ -577,51 +582,37 @@ export function VideoShardsStudio() {
               {selectedModel.tweetSummary}
             </p>
 
-            {/* Real X Video Preview Player (paused during active decode to preserve 100% NVDEC & bandwidth) */}
-            <div className="relative overflow-hidden rounded-xl border border-[#14171F]/15 bg-[#0F1117] aspect-video">
-              {activeVideoUrl ? (
-                <>
-                  {phase === "decoding" ? (
-                    <div className="flex h-full flex-col items-center justify-center p-4 text-center">
-                      <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[#10B981]/15 border border-[#10B981]/30 px-3 py-1 text-[11px] font-mono font-semibold text-[#34D399]">
-                        <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
-                        STREAMING DIRECTLY INTO WEBGPU
-                      </div>
-                      <p className="text-xs text-[#9CA3AF] max-w-xs">
-                        Preview paused while decoding so 100% of your GPU hardware decoder &amp; network bandwidth go to model weights.
-                      </p>
-                    </div>
-                  ) : (
-                    <video
-                      key={activeVideoUrl}
-                      src={activeVideoUrl}
-                      autoPlay
-                      loop
-                      muted
-                      playsInline
-                      className="h-full w-full object-cover opacity-95"
-                    />
-                  )}
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 flex items-center justify-between text-[11px] text-white">
-                    <span className="inline-flex items-center gap-1.5 font-mono">
-                      <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
-                      {activeManifest?.v === 2
-                        ? "LIVE 4K X VIDEO · 3840×2160"
-                        : `LIVE X SHARD #${activeShardIdx + 1}/${activeManifest?.shards.length || 28} · 1920×1080`}
-                    </span>
-                    <span className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px]">
-                      video.twimg.com
-                    </span>
-                  </div>
-                </>
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-[#9CA3AF]">
-                  <span className="mb-1 font-semibold text-white">
-                    Qwen3-4B 4K Video Encoded (52m · 19,008 frames)
-                  </span>
-                  <span>Awaiting live X 4K tweet link — select Qwen3-1.7B above to test live right now.</span>
-                </div>
-              )}
+            {/* Zero-GPU Lightweight Encoded Frame Preview (no <video> decode overhead!) */}
+            <a
+              href={selectedModel.defaultTweetUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="group relative block overflow-hidden rounded-xl border border-[#14171F]/15 bg-[#0F1117] aspect-video"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={selectedModel.previewGif}
+                alt={`${selectedModel.name} encoded video signal preview`}
+                style={{ imageRendering: "pixelated" }}
+                className="h-full w-full object-cover opacity-90 group-hover:opacity-100 transition"
+              />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-2.5 flex items-center justify-between text-[11px] text-white">
+                <span className="inline-flex items-center gap-1.5 font-mono">
+                  <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
+                  {activeManifest?.v === 2
+                    ? "4K PAM-8 SIGNAL · 3840×2160"
+                    : `1080P LUMA SHARD #${activeShardIdx + 1}/${activeManifest?.shards.length || 28}`}
+                </span>
+                <span className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px]">
+                  Open Live X Video ↗
+                </span>
+              </div>
+            </a>
+            <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
+              <span>Zero-GPU preview (100% GPU reserved for decode &amp; inference)</span>
+              <a href="/gallery" className="font-semibold text-[#2563EB] hover:underline">
+                Static Gallery →
+              </a>
             </div>
 
             <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
