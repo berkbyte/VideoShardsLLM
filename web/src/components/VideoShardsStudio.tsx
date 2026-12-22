@@ -198,22 +198,32 @@ export function VideoShardsStudio() {
 
     const manifestKey = getManifestKey(m);
     const totalCount = m.shards.length;
-    const workerCount = m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
+    const isV2Parallel = m.v === 2 && m.shards[0]?.url?.includes(".m3u8");
+    const workerCount = isV2Parallel ? 3 : m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
     const buckets: number[][] = Array.from({ length: workerCount }, () => []);
-    for (let idx = 0; idx < totalCount; idx++) {
-      buckets[idx % workerCount].push(idx);
+    if (isV2Parallel) {
+      for (let wi = 0; wi < workerCount; wi++) buckets[wi] = [0];
+    } else {
+      for (let idx = 0; idx < totalCount; idx++) {
+        buckets[idx % workerCount].push(idx);
+      }
     }
 
     const doneSet = new Set<number>();
     const cachedSet = new Set<number>();
-    const shardFrames = new Map<number, number>();
-    const shardFps = new Map<number, number>();
-    const shardRs = new Map<number, number>();
+    const shardFrames = new Map<string, number>();
+    const shardFps = new Map<string, number>();
+    const shardRs = new Map<string, number>();
 
     try {
       await new Promise<void>((resolve, reject) => {
         let finishedWorkers = 0;
         let failed = false;
+
+        // Wire MessageChannels from v2 sub-workers (1, 2) -> Coordinator (worker 0)
+        const v2Channels = isV2Parallel
+          ? Array.from({ length: workerCount - 1 }, () => new MessageChannel())
+          : [];
 
         for (let wi = 0; wi < workerCount; wi++) {
           const worker = new Worker(
@@ -230,9 +240,10 @@ export function VideoShardsStudio() {
               if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
               if (msg.lastShardSha256) setLastSha256(msg.lastShardSha256);
 
-              shardFrames.set(msg.shardIndex, msg.framesDecoded);
-              shardFps.set(msg.shardIndex, msg.fps);
-              shardRs.set(msg.shardIndex, msg.rsCorrectedBytes);
+              const statKey = isV2Parallel ? `${wi}:${msg.shardIndex}` : String(msg.shardIndex);
+              shardFrames.set(statKey, msg.framesDecoded);
+              shardFps.set(statKey, msg.fps);
+              shardRs.set(statKey, msg.rsCorrectedBytes);
 
               if (msg.status === "cached") {
                 cachedSet.add(msg.shardIndex);
@@ -245,7 +256,7 @@ export function VideoShardsStudio() {
               setCachedShards(cachedSet.size);
               let sumFrames = 0;
               for (const v of shardFrames.values()) sumFrames += v;
-              setFramesDecoded(sumFrames);
+              setFramesDecoded(Math.min(sumFrames, m.shards.reduce((a, s) => a + s.frames, 0)));
               let sumTotal = 0;
               for (const s of m.shards) sumTotal += s.frames;
               setTotalFrames(sumTotal);
@@ -263,7 +274,7 @@ export function VideoShardsStudio() {
               } else if (msg.status === "decoding") {
                 setStatusText(
                   m.v === 2
-                    ? `Decoding 4K X video (${msg.framesDecoded.toLocaleString()} / ${msg.totalFrames.toLocaleString()} frames)...`
+                    ? `Decoding 4K X video (${Math.min(sumFrames, sumTotal).toLocaleString()} / ${sumTotal.toLocaleString()} frames · ${workerCount}x WebGPU)...`
                     : `Decoding X video shards (${doneSet.size}/${totalCount} verified)...`
                 );
               } else if (msg.status === "cached") {
@@ -287,13 +298,45 @@ export function VideoShardsStudio() {
             reject(new Error(err.message || "Decoder worker crashed"));
           };
 
-          worker.postMessage({
-            type: "start",
-            manifest: m,
-            manifestKey,
-            shardIndices: buckets[wi],
-            saveManifest: wi === 0,
-          });
+          if (isV2Parallel && wi === 0) {
+            const sourcePorts = v2Channels.map((ch) => ch.port1);
+            worker.postMessage(
+              {
+                type: "start",
+                manifest: m,
+                manifestKey,
+                shardIndices: buckets[wi],
+                saveManifest: true,
+                v2WorkerIndex: 0,
+                v2WorkerCount: workerCount,
+                v2SourcePorts: sourcePorts,
+              },
+              sourcePorts
+            );
+          } else if (isV2Parallel) {
+            const sinkPort = v2Channels[wi - 1].port2;
+            worker.postMessage(
+              {
+                type: "start",
+                manifest: m,
+                manifestKey,
+                shardIndices: buckets[wi],
+                saveManifest: false,
+                v2WorkerIndex: wi,
+                v2WorkerCount: workerCount,
+                v2SinkPort: sinkPort,
+              },
+              [sinkPort]
+            );
+          } else {
+            worker.postMessage({
+              type: "start",
+              manifest: m,
+              manifestKey,
+              shardIndices: buckets[wi],
+              saveManifest: wi === 0,
+            });
+          }
         }
       });
 

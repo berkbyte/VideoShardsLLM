@@ -374,8 +374,13 @@ async function decodeV2ShardToOpfs(
   shardIndex: number,
   totalShards: number,
   verifiedSoFar: number,
-  cachedSoFar: number
+  cachedSoFar: number,
+  v2WorkerIndex = 0,
+  v2WorkerCount = 1,
+  v2SinkPort?: MessagePort,
+  v2SourcePorts?: MessagePort[]
 ): Promise<{ rsCorrectedBytes: number }> {
+  const isCoordinator = v2WorkerIndex === 0;
   post({
     type: "progress",
     shardIndex,
@@ -407,10 +412,10 @@ async function decodeV2ShardToOpfs(
   const ldpcFailed = new Uint8Array(V2_N_LDPC_PER_SB);
   const rsHasErr = new Uint8Array(V2_N_RS_PER_SB);
   const rsCw = new Uint8Array(V2_RS_NSIZE);
-  const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
 
-  const writer = await openStreamingShardWriter(manifestKey, shard.id);
+  const writer = isCoordinator ? await openStreamingShardWriter(manifestKey, shard.id) : null;
   const vs2zExpected = manifest.vs2z_bytes ?? shard.size;
+  const totalSbsExpected = shard.superblocks ?? Math.ceil(vs2zExpected / V2_SB_CAP_BYTES);
   let vs2zReceived = 0;
   let vs2zBuf = new Uint8Array(0);
   let vs2zHeaderParsed = false;
@@ -418,7 +423,7 @@ async function decodeV2ShardToOpfs(
 
   let framesSeen = 0;
   let sbLocalFrame = 0;
-  let sbIdx = 0;
+  let currentSbIdx = 0;
   let totalRsCorrected = 0;
   let reusableFrameBuf = new Uint8Array(0);
   const decodeStartMs = performance.now();
@@ -438,6 +443,7 @@ async function decodeV2ShardToOpfs(
   };
 
   const feedVs2zBytes = async (chunk: Uint8Array) => {
+    if (!writer) return;
     const merged = new Uint8Array(vs2zBuf.byteLength + chunk.byteLength);
     merged.set(vs2zBuf, 0);
     merged.set(chunk, vs2zBuf.byteLength);
@@ -478,7 +484,54 @@ async function decodeV2ShardToOpfs(
     }
   };
 
-  const processSuperBlock = async () => {
+  // Ordered Super-Block collector on Coordinator (Worker 0)
+  const pendingSbs = new Map<number, Uint8Array>();
+  let nextSbToWrite = 0;
+  let writeChain: Promise<void> = Promise.resolve();
+  let allSbsDoneResolve: (() => void) | null = null;
+
+  const enqueueDecodedSb = (sbIdx: number, data: Uint8Array) => {
+    pendingSbs.set(sbIdx, data);
+    writeChain = writeChain.then(async () => {
+      try {
+        while (pendingSbs.has(nextSbToWrite)) {
+          const buf = pendingSbs.get(nextSbToWrite)!;
+          pendingSbs.delete(nextSbToWrite);
+          const take = Math.min(V2_SB_CAP_BYTES, vs2zExpected - vs2zReceived);
+          if (take > 0) {
+            await feedVs2zBytes(buf.subarray(0, take));
+            vs2zReceived += take;
+          }
+          nextSbToWrite++;
+        }
+        if (nextSbToWrite >= totalSbsExpected && allSbsDoneResolve) {
+          allSbsDoneResolve();
+          allSbsDoneResolve = null;
+        }
+      } catch (err) {
+        if (!decodeError) {
+          decodeError = err instanceof Error ? err : new Error(String(err));
+        }
+        if (allSbsDoneResolve) {
+          allSbsDoneResolve();
+          allSbsDoneResolve = null;
+        }
+      }
+    });
+  };
+
+  if (isCoordinator && v2SourcePorts && v2SourcePorts.length > 0) {
+    for (const port of v2SourcePorts) {
+      port.onmessage = (ev: MessageEvent<{ type: string; sbIdx: number; buffer: ArrayBuffer }>) => {
+        if (ev.data?.type === "v2_sb_data") {
+          enqueueDecodedSb(ev.data.sbIdx, new Uint8Array(ev.data.buffer));
+        }
+      };
+      port.start();
+    }
+  }
+
+  const processSuperBlock = async (sbIdxForBlock: number) => {
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
       await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 35);
@@ -496,6 +549,7 @@ async function decodeV2ShardToOpfs(
     }
 
     // 2) Outer Syndrome-Guided Erasure RS(255, 245) — GPU already verified 0-syndrome codewords!
+    const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
     let outPos = 0;
     for (let i = 0; i < V2_N_RS_PER_SB; i++) {
       if (gpuV2 && rsHasErr[i] === 0) {
@@ -515,29 +569,34 @@ async function decodeV2ShardToOpfs(
       }
       const nErr = rsDecodeWithErasures(rsCw, rsNsym, erasePos);
       if (nErr < 0) {
-        throw new Error(`v2-4K RS decode failed at super-block ${sbIdx}, codeword ${i}`);
+        throw new Error(`v2-4K RS decode failed at super-block ${sbIdxForBlock}, codeword ${i}`);
       }
       totalRsCorrected += nErr;
       sbOut.set(rsCw.subarray(0, V2_RS_K), outPos);
       outPos += V2_RS_K;
     }
 
-    // 3) Stream-decompress VS2Z blocks straight to OPFS
-    const take = Math.min(V2_SB_CAP_BYTES, vs2zExpected - vs2zReceived);
-    if (take > 0) {
-      await feedVs2zBytes(sbOut.subarray(0, take));
-      vs2zReceived += take;
+    // 3) Hand off decoded Super-Block to Coordinator's ordered VS2Z -> OPFS writer
+    if (isCoordinator) {
+      enqueueDecodedSb(sbIdxForBlock, sbOut);
+      await writeChain;
+    } else if (v2SinkPort) {
+      v2SinkPort.postMessage(
+        { type: "v2_sb_data", sbIdx: sbIdxForBlock, buffer: sbOut.buffer },
+        [sbOut.buffer]
+      );
     }
-    sbIdx++;
   };
+
+  let isPerSegmentHls = false;
+  let progressiveFramesSeen = 0;
 
   const handleFrame = (frame: VideoFrame) => {
     pendingFrames++;
     const work = async () => {
       try {
-        const curIdx = framesSeen++;
-        if (curIdx >= warmupFrames && vs2zReceived < vs2zExpected) {
-          const payloadFidx = curIdx - warmupFrames;
+        if (isPerSegmentHls) {
+          const payloadFidx = currentSbIdx * sbFrames + sbLocalFrame;
           if (gpuV2) {
             await gpuV2.ingestFrame(frame, payloadFidx, sbLocalFrame);
           } else if (sbLlrs) {
@@ -548,10 +607,8 @@ async function decodeV2ShardToOpfs(
             const layout = await frame.copyTo(reusableFrameBuf);
             const yStride = layout[0]?.stride ?? frame.codedWidth;
             const yOffset = layout[0]?.offset ?? 0;
-            const ySlice = reusableFrameBuf.subarray(yOffset);
-
             extractV2FrameLlrsFromYPlane(
-              ySlice,
+              reusableFrameBuf.subarray(yOffset),
               yStride,
               payloadFidx,
               sbLlrs,
@@ -559,10 +616,37 @@ async function decodeV2ShardToOpfs(
             );
           }
           sbLocalFrame++;
+          framesSeen++;
+        } else {
+          const curIdx = progressiveFramesSeen++;
+          framesSeen++;
+          if (curIdx >= warmupFrames && vs2zReceived < vs2zExpected) {
+            const payloadFidx = curIdx - warmupFrames;
+            if (gpuV2) {
+              await gpuV2.ingestFrame(frame, payloadFidx, sbLocalFrame);
+            } else if (sbLlrs) {
+              const neededSize = frame.allocationSize();
+              if (reusableFrameBuf.byteLength < neededSize) {
+                reusableFrameBuf = new Uint8Array(neededSize);
+              }
+              const layout = await frame.copyTo(reusableFrameBuf);
+              const yStride = layout[0]?.stride ?? frame.codedWidth;
+              const yOffset = layout[0]?.offset ?? 0;
+              extractV2FrameLlrsFromYPlane(
+                reusableFrameBuf.subarray(yOffset),
+                yStride,
+                payloadFidx,
+                sbLlrs,
+                sbLocalFrame * V2_BITS_PER_FRAME
+              );
+            }
+            sbLocalFrame++;
 
-          if (sbLocalFrame === sbFrames) {
-            sbLocalFrame = 0;
-            await processSuperBlock();
+            if (sbLocalFrame === sbFrames) {
+              sbLocalFrame = 0;
+              await processSuperBlock(currentSbIdx);
+              currentSbIdx++;
+            }
           }
         }
 
@@ -730,37 +814,125 @@ async function decodeV2ShardToOpfs(
         throw new Error("Invalid v2 HLS fMP4 playlist (missing EXT-X-MAP or segments)");
       }
 
-      let fileOffset = 0;
-      const initBuf = (await fetchWithRetry(initUrl)) as MP4Box.MP4BoxBuffer;
-      initBuf.fileStart = fileOffset;
-      fileOffset += initBuf.byteLength;
-      mp4boxFile.appendBuffer(initBuf);
+      const initRaw = await fetchWithRetry(initUrl);
+
+      // Extract VideoDecoderConfig once from init.mp4
+      const initProbe = MP4Box.createFile();
+      initProbe.onError = (e: string) => {
+        if (!decodeError) decodeError = new Error(`MP4Box init error: ${e}`);
+      };
+      initProbe.onReady = (info: MP4Box.Movie) => {
+        const videoTrack = info.videoTracks[0];
+        if (!videoTrack) {
+          decodeError = new Error("No video track found in v2-4K init segment");
+          return;
+        }
+        const desc = extractAvcDescription(initProbe, videoTrack.id);
+        decoderConfig = {
+          codec: videoTrack.codec,
+          codedWidth: videoTrack.track_width || manifest.codec.w,
+          codedHeight: videoTrack.track_height || manifest.codec.h,
+          description: desc,
+          hardwareAcceleration: "prefer-hardware",
+        };
+      };
+      const initProbeBuf = initRaw.slice(0) as MP4Box.MP4BoxBuffer;
+      initProbeBuf.fileStart = 0;
+      initProbe.appendBuffer(initProbeBuf);
       if (decodeError) throw decodeError;
       ensureDecoderConfigured();
 
-      // Stream 3-second fMP4 (.m4s) segments with 8-segment lookahead prefetch
-      const PREFETCH = 8;
+      // Each 3-second .m4s segment is an independent 18-frame Super-Block!
+      // Skip warmup segments (0, 1) and stride across parallel workers (w, w+W, w+2W, ...)
+      isPerSegmentHls = true;
+      const warmupSegs = Math.round(warmupFrames / sbFrames);
+      const mySbIndices: number[] = [];
+      for (let sb = v2WorkerIndex; sb < totalSbsExpected; sb += v2WorkerCount) {
+        if (warmupSegs + sb < segUrls.length) {
+          mySbIndices.push(sb);
+        }
+      }
+
+      const PREFETCH = 3;
       const inflight = new Map<number, Promise<ArrayBuffer>>();
-      const startFetch = (idx: number) => {
-        if (idx < segUrls.length && !inflight.has(idx)) {
-          inflight.set(idx, fetchWithRetry(segUrls[idx]));
+      const startFetch = (listIdx: number) => {
+        if (listIdx < mySbIndices.length && !inflight.has(listIdx)) {
+          const segIdx = warmupSegs + mySbIndices[listIdx];
+          inflight.set(listIdx, fetchWithRetry(segUrls[segIdx]));
         }
       };
-      for (let p = 0; p < Math.min(PREFETCH, segUrls.length); p++) startFetch(p);
+      for (let p = 0; p < Math.min(PREFETCH, mySbIndices.length); p++) startFetch(p);
 
-      for (let sIdx = 0; sIdx < segUrls.length; sIdx++) {
+      const demuxSingleSegment = (segRaw: ArrayBuffer): EncodedVideoChunk[] => {
+        const segMp4 = MP4Box.createFile();
+        const segChunks: EncodedVideoChunk[] = [];
+        segMp4.onError = (e: string) => {
+          if (!decodeError) decodeError = new Error(`MP4Box segment error: ${e}`);
+        };
+        segMp4.onReady = (info: MP4Box.Movie) => {
+          const vt = info.videoTracks[0];
+          if (vt) {
+            segMp4.setExtractionOptions(vt.id, null, { nbSamples: 64 });
+            segMp4.start();
+          }
+        };
+        segMp4.onSamples = (_id: number, _user: unknown, samples: MP4Box.Sample[]) => {
+          for (const s of samples) {
+            if (!s.data) continue;
+            segChunks.push(
+              new EncodedVideoChunk({
+                type: s.is_sync ? "key" : "delta",
+                timestamp: Math.round((s.cts * 1_000_000) / s.timescale),
+                duration: Math.round((s.duration * 1_000_000) / s.timescale),
+                data: s.data,
+              })
+            );
+          }
+        };
+        const ib = initRaw.slice(0) as MP4Box.MP4BoxBuffer;
+        ib.fileStart = 0;
+        segMp4.appendBuffer(ib);
+        const sb = segRaw as MP4Box.MP4BoxBuffer;
+        sb.fileStart = ib.byteLength;
+        segMp4.appendBuffer(sb);
+        segMp4.flush();
+        return segChunks;
+      };
+
+      for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
         if (decodeError) throw decodeError;
-        if (vs2zReceived >= vs2zExpected) break;
-        startFetch(sIdx + PREFETCH);
-        const segPromise = inflight.get(sIdx)!;
-        inflight.delete(sIdx);
-        const segBuf = (await segPromise) as MP4Box.MP4BoxBuffer;
-        segBuf.fileStart = fileOffset;
-        fileOffset += segBuf.byteLength;
-        mp4boxFile.appendBuffer(segBuf);
-        mp4boxFile.flush();
-        await drainPendingChunks();
+        startFetch(listIdx + PREFETCH);
+        const segPromise = inflight.get(listIdx)!;
+        inflight.delete(listIdx);
+        const segRaw = await segPromise;
+
+        currentSbIdx = mySbIndices[listIdx];
+        sbLocalFrame = 0;
+        const segChunks = demuxSingleSegment(segRaw);
+        if (decodeError) throw decodeError;
+        for (const chunk of segChunks) {
+          if (decodeError) throw decodeError;
+          videoDecoder!.decode(chunk);
+        }
+        await videoDecoder!.flush();
+        await frameQueue;
+        if (decodeError) throw decodeError;
+
+        if (sbLocalFrame !== sbFrames) {
+          throw new Error(
+            `v2-4K segment ${currentSbIdx} decoded ${sbLocalFrame} frames (expected ${sbFrames})`
+          );
+        }
+        await processSuperBlock(currentSbIdx);
       }
+
+      if (isCoordinator && nextSbToWrite < totalSbsExpected && !decodeError) {
+        await new Promise<void>((resolve) => {
+          allSbsDoneResolve = resolve;
+          if (nextSbToWrite >= totalSbsExpected) resolve();
+        });
+      }
+      await writeChain;
     } else {
       const mp4ArrayBuffer = await fetchWithRetry(shard.url);
       const buf = mp4ArrayBuffer as MP4Box.MP4BoxBuffer;
@@ -779,7 +951,7 @@ async function decodeV2ShardToOpfs(
     if (decodeError) throw decodeError;
   } finally {
     gpuV2?.destroy();
-    await writer.close();
+    if (writer) await writer.close();
   }
 
   return { rsCorrectedBytes: totalRsCorrected };
@@ -792,9 +964,23 @@ self.onmessage = async (
     manifestKey: string;
     shardIndices?: number[];
     saveManifest?: boolean;
+    v2WorkerIndex?: number;
+    v2WorkerCount?: number;
+    v2SinkPort?: MessagePort;
+    v2SourcePorts?: MessagePort[];
   }>
 ) => {
-  const { type, manifest, manifestKey, shardIndices, saveManifest = true } = event.data;
+  const {
+    type,
+    manifest,
+    manifestKey,
+    shardIndices,
+    saveManifest = true,
+    v2WorkerIndex = 0,
+    v2WorkerCount = 1,
+    v2SinkPort,
+    v2SourcePorts,
+  } = event.data;
   if (type !== "start") return;
 
   const t0 = performance.now();
@@ -816,7 +1002,7 @@ self.onmessage = async (
       const alreadyValid = await isShardCachedAndValid(
         manifestKey,
         shard.id,
-        shard.size,
+        manifest.v === 2 ? manifest.total_bytes : shard.size,
         shard.sha256
       );
 
@@ -848,25 +1034,31 @@ self.onmessage = async (
           i,
           totalShards,
           verifiedShards,
-          cachedShards
+          cachedShards,
+          v2WorkerIndex,
+          v2WorkerCount,
+          v2SinkPort,
+          v2SourcePorts
         );
         verifiedShards++;
         totalRsCorrectedBytes += v2Res.rsCorrectedBytes;
 
-        post({
-          type: "progress",
-          shardIndex: i,
-          totalShards,
-          shardId: shard.id,
-          status: "done",
-          framesDecoded: shard.frames,
-          totalFrames: shard.frames,
-          fps: 0,
-          rsCorrectedBytes: v2Res.rsCorrectedBytes,
-          verifiedShards,
-          cachedShards,
-          lastShardSha256: shard.sha256,
-        });
+        if (v2WorkerIndex === 0) {
+          post({
+            type: "progress",
+            shardIndex: i,
+            totalShards,
+            shardId: shard.id,
+            status: "done",
+            framesDecoded: shard.frames,
+            totalFrames: shard.frames,
+            fps: 0,
+            rsCorrectedBytes: v2Res.rsCorrectedBytes,
+            verifiedShards,
+            cachedShards,
+            lastShardSha256: shard.sha256,
+          });
+        }
         continue;
       }
 

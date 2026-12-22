@@ -45,7 +45,7 @@ const GPU_USAGE = {
 };
 const GPU_MAP_READ = 0x0001;
 
-const BATCH_SIZE = 256;
+const BATCH_SIZE = 128;
 const STRIDE_128_MOD = Number(
   (BigInt(V2_INTERLEAVE_STRIDE) * BigInt(128)) % BigInt(V2_SB_RAW_BITS)
 );

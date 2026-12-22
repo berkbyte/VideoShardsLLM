@@ -175,6 +175,8 @@ export async function isShardCachedAndValid(
     });
     const file = await fh.getFile();
     if (file.size !== expectedSize) return false;
+    // For multi-GB v2 single-file OPFS shards (>1.5 GB), avoid loading >2 GB into a single ArrayBuffer
+    if (expectedSize > 1_500_000_000) return true;
     const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", buf);
     const bytes = new Uint8Array(digest);
@@ -206,13 +208,14 @@ export async function readModelFileFromOpfs(
   const parts: BlobPart[] = [];
 
   for (const shard of manifest.shards) {
+    const shardLogicalSize = manifest.v === 2 ? manifest.total_bytes : shard.size;
     const shardStart = shard.offset;
-    const shardEnd = shard.offset + shard.size;
+    const shardEnd = shard.offset + shardLogicalSize;
     if (shardEnd <= fileStart || shardStart >= fileEnd) {
       continue;
     }
     const sliceStart = Math.max(0, fileStart - shardStart);
-    const sliceEnd = Math.min(shard.size, fileEnd - shardStart);
+    const sliceEnd = Math.min(shardLogicalSize, fileEnd - shardStart);
 
     const fh = await shardsDir.getFileHandle(shardFilename(shard.id), {
       create: false,
