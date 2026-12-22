@@ -522,7 +522,7 @@ export class WebGpuV2Decoder {
   private frameParamsBuf: any;
   private maskBuf: any;
   private frameMetaBuf: any;
-  private sbLlrsBuf: any;
+  private sbLlrsBufs: [any, any];
 
   private graphBuf: any;
   private cwBaseOffsetsBuf: any;
@@ -539,8 +539,8 @@ export class WebGpuV2Decoder {
   private readConvBuf: any;
   private readRsErrBuf: any;
 
-  private borderBindGroup: any;
-  private ldpcBindGroup: any;
+  private borderBindGroups: [any, any];
+  private ldpcBindGroups: [any, any];
   private rsSyndromeBindGroup: any;
 
   private constructor(device: any, nb: number, kb: number, Z: number, dv: number, adapterLabel = "") {
@@ -693,10 +693,11 @@ export class WebGpuV2Decoder {
       size: 16,
       usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
     });
-    this.sbLlrsBuf = device.createBuffer({
-      size: Math.ceil(V2_SB_RAW_BITS / 4) * 4, // 27.8 MB packed i8x4
-      usage: GPU_USAGE.STORAGE,
-    });
+    const sbLlrBytes = Math.ceil(V2_SB_RAW_BITS / 4) * 4; // 27.8 MB packed i8x4 per slot
+    this.sbLlrsBufs = [
+      device.createBuffer({ size: sbLlrBytes, usage: GPU_USAGE.STORAGE }),
+      device.createBuffer({ size: sbLlrBytes, usage: GPU_USAGE.STORAGE }),
+    ];
 
     this.graphBuf = device.createBuffer({
       size: graphPacked.byteLength,
@@ -741,31 +742,35 @@ export class WebGpuV2Decoder {
       usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
     });
 
-    this.borderBindGroup = device.createBindGroup({
-      layout: llrBgl,
-      entries: [
-        { binding: 0, resource: { buffer: this.blockLumaBuf } },
-        { binding: 1, resource: { buffer: this.frameParamsBuf } },
-        { binding: 2, resource: { buffer: this.maskBuf } },
-        { binding: 3, resource: { buffer: this.sbLlrsBuf } },
-        { binding: 4, resource: { buffer: this.frameMetaBuf } },
-      ],
-    });
+    this.borderBindGroups = [0, 1].map((slot) =>
+      device.createBindGroup({
+        layout: llrBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.blockLumaBuf } },
+          { binding: 1, resource: { buffer: this.frameParamsBuf } },
+          { binding: 2, resource: { buffer: this.maskBuf } },
+          { binding: 3, resource: { buffer: this.sbLlrsBufs[slot] } },
+          { binding: 4, resource: { buffer: this.frameMetaBuf } },
+        ],
+      })
+    ) as [any, any];
 
-    this.ldpcBindGroup = device.createBindGroup({
-      layout: this.ldpcPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: this.sbLlrsBuf } },
-        { binding: 1, resource: { buffer: this.graphBuf } },
-        { binding: 2, resource: { buffer: this.cwBaseOffsetsBuf } },
-        { binding: 3, resource: { buffer: this.qBuf } },
-        { binding: 4, resource: { buffer: this.rBuf } },
-        { binding: 5, resource: { buffer: this.postBuf } },
-        { binding: 6, resource: { buffer: this.outWordsBuf } },
-        { binding: 7, resource: { buffer: this.outConvergedBuf } },
-        { binding: 8, resource: { buffer: this.batchMetaBuf } },
-      ],
-    });
+    this.ldpcBindGroups = [0, 1].map((slot) =>
+      device.createBindGroup({
+        layout: this.ldpcPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.sbLlrsBufs[slot] } },
+          { binding: 1, resource: { buffer: this.graphBuf } },
+          { binding: 2, resource: { buffer: this.cwBaseOffsetsBuf } },
+          { binding: 3, resource: { buffer: this.qBuf } },
+          { binding: 4, resource: { buffer: this.rBuf } },
+          { binding: 5, resource: { buffer: this.postBuf } },
+          { binding: 6, resource: { buffer: this.outWordsBuf } },
+          { binding: 7, resource: { buffer: this.outConvergedBuf } },
+          { binding: 8, resource: { buffer: this.batchMetaBuf } },
+        ],
+      })
+    ) as [any, any];
 
     this.rsSyndromeBindGroup = device.createBindGroup({
       layout: this.rsSyndromePipeline.getBindGroupLayout(0),
@@ -819,7 +824,8 @@ export class WebGpuV2Decoder {
   async ingestFrame(
     frame: VideoFrame,
     payloadFidx: number,
-    sbLocalFrame: number
+    sbLocalFrame: number,
+    slot: 0 | 1 = 0
   ): Promise<void> {
     const maskRaw = prngMask(V2_MASK_BYTES_PER_FRAME, payloadFidx + 1);
     const padded = new Uint8Array(Math.ceil(maskRaw.byteLength / 4) * 4);
@@ -847,27 +853,25 @@ export class WebGpuV2Decoder {
 
     const p2 = enc.beginComputePass();
     p2.setPipeline(this.borderPipeline);
-    p2.setBindGroup(0, this.borderBindGroup);
+    p2.setBindGroup(0, this.borderBindGroups[slot]);
     p2.dispatchWorkgroups(1);
     p2.end();
 
     const p3 = enc.beginComputePass();
     p3.setPipeline(this.llrPipeline);
-    p3.setBindGroup(0, this.borderBindGroup);
+    p3.setBindGroup(0, this.borderBindGroups[slot]);
     p3.dispatchWorkgroups(Math.ceil((V2_CELLS_PER_FRAME / 4) / 256));
     p3.end();
 
     this.device.queue.submit([enc.finish()]);
-    if (sbLocalFrame % 6 === 5) {
-      await this.device.queue.onSubmittedWorkDone();
-    }
   }
 
   async decodeSuperBlockLdpc(
     outInfoBytes: Uint8Array,
     outLdpcFailed: Uint8Array,
     outRsHasErr: Uint8Array,
-    maxIter = 12
+    maxIter = 12,
+    slot: 0 | 1 = 0
   ): Promise<{ gpuInMs: number; ldpcMs: number; rsGpuMs: number }> {
     const t0 = performance.now();
     this.device.queue.writeBuffer(
@@ -879,7 +883,7 @@ export class WebGpuV2Decoder {
     const enc = this.device.createCommandEncoder();
     const ldpcPass = enc.beginComputePass();
     ldpcPass.setPipeline(this.ldpcPipeline);
-    ldpcPass.setBindGroup(0, this.ldpcBindGroup);
+    ldpcPass.setBindGroup(0, this.ldpcBindGroups[slot]);
     ldpcPass.dispatchWorkgroups(BATCH_SIZE);
     ldpcPass.end();
 
@@ -939,7 +943,8 @@ export class WebGpuV2Decoder {
     this.frameParamsBuf?.destroy();
     this.maskBuf?.destroy();
     this.frameMetaBuf?.destroy();
-    this.sbLlrsBuf?.destroy();
+    this.sbLlrsBufs?.[0]?.destroy();
+    this.sbLlrsBufs?.[1]?.destroy();
     this.graphBuf?.destroy();
     this.cwBaseOffsetsBuf?.destroy();
     this.qBuf?.destroy();

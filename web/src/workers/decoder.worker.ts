@@ -545,14 +545,18 @@ async function decodeV2ShardToOpfs(
 
   let lastTimingNote = "";
 
-  const processSuperBlock = async (sbIdxForBlock: number, netMs = 0, vidMs = 0) => {
+  const processSuperBlock = async (
+    sbIdxForBlock: number,
+    netMs = 0,
+    vidMs = 0,
+    slot: 0 | 1 = 0,
+    vidModeLabel = "HW"
+  ) => {
     const tLdpc0 = performance.now();
-    let gpuInMs = 0;
     let ldpcMs = 0;
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
-      const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 12);
-      gpuInMs = gTim.gpuInMs;
+      const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 12, slot);
       ldpcMs = gTim.ldpcMs;
     } else if (qc && sbLlrs && cwLlr) {
       rsHasErr.fill(1);
@@ -611,7 +615,7 @@ async function decodeV2ShardToOpfs(
       );
     }
     const tVs2z1 = performance.now();
-    lastTimingNote = `SB#${sbIdxForBlock}: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · gpuIn ${Math.round(gpuInMs)}ms · ldpc ${Math.round(ldpcMs)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
+    lastTimingNote = `SB#${sbIdxForBlock} [${vidModeLabel}]: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · ldpc ${Math.round(ldpcMs)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
   };
 
   let isPerSegmentHls = false;
@@ -931,79 +935,106 @@ async function decodeV2ShardToOpfs(
         return segChunks;
       };
 
-      // Zero-flush continuous NVDEC pipeline: feed next segment's first 4 chunks to push out B-frames
-      // without ever calling videoDecoder.flush() between segments (prevents MediaFoundation drain stalls!)
+      // Zero-flush continuous pipeline with 2-segment pre-feed, double-buffered WebGPU LDPC overlap,
+      // and automatic failover to multi-threaded SW H.264 if foreground NVDEC throttles (>420ms/SB).
       const readyFrames: VideoFrame[] = [];
       let frameAvailResolve: (() => void) | null = null;
-      const hlsDecoder = new VideoDecoder({
-        output: (frame) => {
-          readyFrames.push(frame);
-          if (frameAvailResolve) {
-            const r = frameAvailResolve;
-            frameAvailResolve = null;
-            r();
-          }
-        },
-        error: (err) => {
-          decodeError = err instanceof Error ? err : new Error(String(err));
-          if (frameAvailResolve) {
-            const r = frameAvailResolve;
-            frameAvailResolve = null;
-            r();
-          }
-        },
-      });
-      hlsDecoder.configure(decoderConfig!);
+      let usingSwVideo = false;
+      let slowHwStreak = 0;
+
+      const createHlsDecoder = (hwAccel: "prefer-hardware" | "prefer-software"): VideoDecoder => {
+        const dec = new VideoDecoder({
+          output: (frame) => {
+            readyFrames.push(frame);
+            if (frameAvailResolve) {
+              const r = frameAvailResolve;
+              frameAvailResolve = null;
+              r();
+            }
+          },
+          error: (err) => {
+            decodeError = err instanceof Error ? err : new Error(String(err));
+            if (frameAvailResolve) {
+              const r = frameAvailResolve;
+              frameAvailResolve = null;
+              r();
+            }
+          },
+        });
+        dec.configure({
+          ...decoderConfig!,
+          hardwareAcceleration: hwAccel,
+          optimizeForLatency: hwAccel === "prefer-hardware",
+        });
+        return dec;
+      };
+
+      let hlsDecoder = createHlsDecoder("prefer-hardware");
       // Close the unused default videoDecoder created by ensureDecoderConfigured
       if (videoDecoder) {
         (videoDecoder as VideoDecoder).close();
         videoDecoder = null;
       }
 
+      const demuxedCache = new Map<number, EncodedVideoChunk[]>();
+      const getDemuxedSeg = async (idx: number): Promise<{ chunks: EncodedVideoChunk[]; netMs: number }> => {
+        const cached = demuxedCache.get(idx);
+        if (cached) return { chunks: cached, netMs: 0 };
+        startFetch(idx);
+        startFetch(idx + PREFETCH);
+        const tF0 = performance.now();
+        const raw = await inflight.get(idx)!;
+        inflight.delete(idx);
+        const netMs = performance.now() - tF0;
+        const chunks = demuxSingleSegment(raw);
+        demuxedCache.set(idx, chunks);
+        return { chunks, netMs };
+      };
+
+      let nextSegToFeed = 0;
+      const feedSegIfNeeded = async (targetUpToExclusive: number): Promise<number> => {
+        let totalNet = 0;
+        while (nextSegToFeed < targetUpToExclusive) {
+          if (nextSegToFeed < mySbIndices.length) {
+            const { chunks, netMs } = await getDemuxedSeg(nextSegToFeed);
+            totalNet += netMs;
+            for (const ch of chunks) {
+              if (decodeError) throw decodeError;
+              hlsDecoder.decode(ch);
+            }
+            nextSegToFeed++;
+          } else if (nextSegToFeed === mySbIndices.length) {
+            nextSegToFeed++;
+            hlsDecoder.flush().catch(() => {});
+          } else {
+            break;
+          }
+        }
+        return totalNet;
+      };
+
       try {
-        let nextChunks: EncodedVideoChunk[] = [];
+        // Prime 2 full segments (36 chunks) so HW NVDEC and SW FFmpeg thread pools never starve
         if (mySbIndices.length > 0) {
-          const firstRaw = await inflight.get(0)!;
-          inflight.delete(0);
-          nextChunks = demuxSingleSegment(firstRaw);
+          await feedSegIfNeeded(Math.min(2, mySbIndices.length + 1));
         }
 
         // Rolling 8-SB FPS window so startup fetch or 1 brief network hiccup never permanently drags FPS
         const sbTimes: number[] = [];
+        let prevSbTask: Promise<void> | null = null;
+        let lastSbDoneMs = performance.now();
+
         for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
           if (decodeError) throw decodeError;
           const sbIdxNow = mySbIndices[listIdx];
-          const tSbStart = performance.now();
-          const tNet0 = tSbStart;
-          let netMs = 0;
-
+          const slot: 0 | 1 = (listIdx & 1) as 0 | 1;
           const tVid0 = performance.now();
-          for (const chunk of nextChunks) {
-            if (decodeError) throw decodeError;
-            hlsDecoder.decode(chunk);
-          }
 
-          if (listIdx + 1 < mySbIndices.length) {
-            startFetch(listIdx + PREFETCH);
-            startFetch(listIdx + 1);
-            const tF0 = performance.now();
-            const nextRaw = await inflight.get(listIdx + 1)!;
-            inflight.delete(listIdx + 1);
-            netMs = performance.now() - tF0;
-            nextChunks = demuxSingleSegment(nextRaw);
-            // Push 4 chunks of next segment to flush B-frame reorder buffer with ZERO hlsDecoder.flush()!
-            const kick = Math.min(4, nextChunks.length);
-            for (let c = 0; c < kick; c++) {
-              if (decodeError) throw decodeError;
-              hlsDecoder.decode(nextChunks[c]);
-            }
-            nextChunks = nextChunks.slice(kick);
-          } else {
-            netMs = performance.now() - tNet0;
-            hlsDecoder.flush();
-          }
+          // Always keep at least 1 full segment ahead in VideoDecoder's queue (zero flush stalls!)
+          const netMs = await feedSegIfNeeded(listIdx + 2);
 
-          // Ingest & close each VideoFrame immediately as it arrives (never fills NVDEC surface pool!)
+          // Ingest & close each VideoFrame immediately into sbLlrsBufs[slot]
+          // (runs IN PARALLEL with prevSbTask's GPU LDPC + CPU RS + VS2Z on the other slot!)
           for (let lf = 0; lf < sbFrames; lf++) {
             while (readyFrames.length === 0 && !decodeError) {
               await new Promise<void>((res) => {
@@ -1015,7 +1046,7 @@ async function decodeV2ShardToOpfs(
             try {
               const payloadFidx = sbIdxNow * sbFrames + lf;
               if (gpuV2) {
-                await gpuV2.ingestFrame(frame, payloadFidx, lf);
+                await gpuV2.ingestFrame(frame, payloadFidx, lf, slot);
               } else if (sbLlrs) {
                 const neededSize = frame.allocationSize();
                 if (reusableFrameBuf.byteLength < neededSize) {
@@ -1037,18 +1068,54 @@ async function decodeV2ShardToOpfs(
             }
             framesSeen++;
           }
-          const vidMs = performance.now() - tVid0 - netMs;
+          const vidMs = Math.max(0, performance.now() - tVid0 - netMs);
+          demuxedCache.delete(listIdx);
 
-          await processSuperBlock(sbIdxNow, netMs, Math.max(0, vidMs));
+          // Wait for previous SB's LDPC/RS/VS2Z to finish before launching this SB's LDPC
+          if (prevSbTask) {
+            await prevSbTask;
+            prevSbTask = null;
+            const now = performance.now();
+            sbTimes.push(now - lastSbDoneMs);
+            lastSbDoneMs = now;
+            if (sbTimes.length > 8) sbTimes.shift();
+          }
+
+          // Detect Windows/NVIDIA foreground NVDEC throttling (>420ms/SB for 2 consecutive SBs)
+          // and seamlessly switch to multi-threaded CPU FFmpeg H.264 on the next keyframe boundary!
+          if (!usingSwVideo) {
+            if (vidMs > 420) {
+              slowHwStreak++;
+              if (slowHwStreak >= 2 && listIdx + 1 < mySbIndices.length) {
+                usingSwVideo = true;
+                for (const f of readyFrames) f.close();
+                readyFrames.length = 0;
+                if (hlsDecoder.state !== "closed") hlsDecoder.close();
+                hlsDecoder = createHlsDecoder("prefer-software");
+                nextSegToFeed = listIdx + 1;
+              }
+            } else {
+              slowHwStreak = 0;
+            }
+          }
+
+          const modeLabel = usingSwVideo ? "SW" : "HW";
+          if (gpuV2) {
+            // Double-buffered: launch LDPC + RS + VS2Z asynchronously so next SB's video decode overlaps!
+            prevSbTask = processSuperBlock(sbIdxNow, netMs, vidMs, slot, modeLabel);
+          } else {
+            await processSuperBlock(sbIdxNow, netMs, vidMs, slot, modeLabel);
+            const now = performance.now();
+            sbTimes.push(now - lastSbDoneMs);
+            lastSbDoneMs = now;
+            if (sbTimes.length > 8) sbTimes.shift();
+          }
 
           const now = performance.now();
-          sbTimes.push(now - tSbStart);
-          if (sbTimes.length > 8) sbTimes.shift();
-          const windowMs = sbTimes.reduce((a, b) => a + b, 0);
-          const rollingFps = Math.round(((sbTimes.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10;
-
-          if (now - lastProgressMs > 750 || listIdx + 1 === mySbIndices.length) {
+          if (sbTimes.length > 0 && (now - lastProgressMs > 750 || listIdx + 1 === mySbIndices.length)) {
             lastProgressMs = now;
+            const windowMs = sbTimes.reduce((a, b) => a + b, 0);
+            const rollingFps = Math.round(((sbTimes.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10;
             post({
               type: "progress",
               shardIndex,
@@ -1066,6 +1133,11 @@ async function decodeV2ShardToOpfs(
               timingNote: lastTimingNote || undefined,
             });
           }
+        }
+
+        if (prevSbTask) {
+          await prevSbTask;
+          prevSbTask = null;
         }
       } finally {
         for (const f of readyFrames) f.close();
