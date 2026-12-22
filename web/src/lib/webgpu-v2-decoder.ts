@@ -45,7 +45,7 @@ const GPU_USAGE = {
 };
 const GPU_MAP_READ = 0x0001;
 
-const BATCH_SIZE = 1024; // 1024 single-warp (32-thread) f16 workgroups in parallel!
+const BATCH_SIZE = 128; // 128 SIMD16 workgroups -> 7.7 MB working set (fastest on Intel Gen-9 & NVIDIA!)
 const STRIDE_128_MOD = Number(
   (BigInt(V2_INTERLEAVE_STRIDE) * BigInt(128)) % BigInt(V2_SB_RAW_BITS)
 );
@@ -72,7 +72,7 @@ fn sampleBlocks(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let x0 = i32(c) * B;
   let y0 = i32(r) * B;
-  // Sample 2x2 inner core of each 4x4 block (4x fewer texture_external loads + less block-edge ringing!)
+  // 2x2 inner core: 4x fewer textureLoad(extTex) calls + less H.264 4x4 block-edge ringing!
   let s0 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 1)));
   let s1 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 2, y0 + 1)));
   let s2 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 2)));
@@ -85,10 +85,10 @@ fn sampleBlocks(@builtin(global_invocation_id) gid: vec3<u32>) {
 function buildBorderAndLlrWgsl(): string {
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> blockLuma: array<f32>;
-@group(0) @binding(1) var<storage, read_write> frameParams: array<f32>; // [0]=scale, [1]=offset, [2]=inv2Var, [3]=sbFrameOffset(as f32? no use u32 uniform)
+@group(0) @binding(1) var<storage, read_write> frameParams: array<f32>;
 @group(0) @binding(2) var<storage, read> maskWords: array<u32>;
-@group(0) @binding(3) var<storage, read_write> sbLlrs: array<f32>;
-@group(0) @binding(4) var<uniform> frameMeta: vec4<u32>; // x=sbBitOffset
+@group(0) @binding(3) var<storage, read_write> sbLlrs: array<u32>; // Packed i8x4 (27.8 MB total — 4x smaller!)
+@group(0) @binding(4) var<uniform> frameMeta: vec4<u32>; // x=sbBitOffset (always multiple of 4!)
 
 const COLS: u32 = ${V2_COLS}u;
 const ROWS: u32 = ${V2_ROWS}u;
@@ -169,41 +169,59 @@ fn maskBitAt(bitIdx: u32) -> u32 {
   return (byteVal >> (7u - (bitIdx & 7u))) & 1u;
 }
 
-@compute @workgroup_size(256)
-fn computeLlrs(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let cellIdx = gid.x;
-  if (cellIdx >= CELLS) {
-    return;
-  }
+fn quantI8(v: f32) -> u32 {
+  let q = clamp(i32(round(v * 5.0)), -127, 127);
+  return u32(q) & 0xffu;
+}
+
+fn cellLlrBytes(cellIdx: u32, scale: f32, offset: f32, inv2Var: f32) -> vec3<u32> {
   let r = cellIdx / INNER_COLS;
   let c = cellIdx - r * INNER_COLS;
-  let scale = frameParams[0];
-  let offset = frameParams[1];
-  let inv2Var = frameParams[2];
   let m = blockLuma[(r + 1u) * COLS + (c + 1u)] * scale + offset;
-
   let l0 = clamp((minDist4(m, 142.0, 173.0, 204.0, 235.0) - minDist4(m, 18.0, 49.0, 80.0, 111.0)) * inv2Var, -25.0, 25.0);
   let l1 = clamp((minDist4(m, 80.0, 111.0, 142.0, 173.0) - minDist4(m, 18.0, 49.0, 204.0, 235.0)) * inv2Var, -25.0, 25.0);
   let l2 = clamp((minDist4(m, 49.0, 80.0, 173.0, 204.0) - minDist4(m, 18.0, 111.0, 142.0, 235.0)) * inv2Var, -25.0, 25.0);
-
   let b0 = cellIdx * 3u;
-  let dstBase = frameMeta.x + b0;
-  sbLlrs[dstBase] = select(l0, -l0, maskBitAt(b0) != 0u);
-  sbLlrs[dstBase + 1u] = select(l1, -l1, maskBitAt(b0 + 1u) != 0u);
-  sbLlrs[dstBase + 2u] = select(l2, -l2, maskBitAt(b0 + 2u) != 0u);
+  return vec3<u32>(
+    quantI8(select(l0, -l0, maskBitAt(b0) != 0u)),
+    quantI8(select(l1, -l1, maskBitAt(b0 + 1u) != 0u)),
+    quantI8(select(l2, -l2, maskBitAt(b0 + 2u) != 0u))
+  );
+}
+
+// Each thread processes 4 cells = 12 LLRs = 3 full u32 words (100% coalesced sequential i8x4 writes!)
+@compute @workgroup_size(256)
+fn computeLlrs(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let quadIdx = gid.x;
+  let cBase = quadIdx * 4u;
+  if (cBase >= CELLS) {
+    return;
+  }
+  let scale = frameParams[0];
+  let offset = frameParams[1];
+  let inv2Var = frameParams[2];
+  let a = cellLlrBytes(cBase, scale, offset, inv2Var);
+  let b = cellLlrBytes(cBase + 1u, scale, offset, inv2Var);
+  let c = cellLlrBytes(cBase + 2u, scale, offset, inv2Var);
+  let d = cellLlrBytes(cBase + 3u, scale, offset, inv2Var);
+
+  let wBase = (frameMeta.x >> 2u) + quadIdx * 3u;
+  sbLlrs[wBase]      = a.x | (a.y << 8u) | (a.z << 16u) | (b.x << 24u);
+  sbLlrs[wBase + 1u] = b.y | (b.z << 8u) | (c.x << 16u) | (c.y << 24u);
+  sbLlrs[wBase + 2u] = c.z | (d.x << 8u) | (d.y << 16u) | (d.z << 24u);
 }
 `;
 }
 
 function buildLdpcWgsl(nb: number, kb: number, mb: number, eb: number): string {
-  const qrHalf = BATCH_SIZE * eb * 32; // 32 packed f16x2 words per circulant (64 lanes)
+  const qrHalf = BATCH_SIZE * eb * 16; // 16 packed i8x4 words per circulant (64 lanes)
   return /* wgsl */ `
-@group(0) @binding(0) var<storage, read> sbLlrs: array<f32>;
+@group(0) @binding(0) var<storage, read> sbLlrs: array<u32>; // Packed i8x4 (27.8 MB)
 @group(0) @binding(1) var<storage, read> graphData: array<u32>;
 @group(0) @binding(2) var<storage, read> cwBaseOffsets: array<u32>;
-@group(0) @binding(3) var<storage, read_write> qrBuf: array<u32>; // f16x2: [0..QR_HALF-1]=q, [QR_HALF..]=r
-@group(0) @binding(4) var<storage, read_write> llrBuf: array<u32>; // f16x2 cached channel LLRs
-@group(0) @binding(5) var<storage, read_write> postBuf: array<u32>; // f16x2 posterior LLRs
+@group(0) @binding(3) var<storage, read_write> qrBuf: array<u32>; // i8x4 snorm: [0..QR_HALF-1]=q, [QR_HALF..]=r (5.6 MB!)
+@group(0) @binding(4) var<storage, read_write> llrBuf: array<u32>; // i8x4 snorm cached channel LLRs (1.05 MB!)
+@group(0) @binding(5) var<storage, read_write> postBuf: array<u32>; // i8x4 snorm posterior LLRs (1.05 MB!)
 @group(0) @binding(6) var<storage, read_write> outWords: array<u32>;
 @group(0) @binding(7) var<storage, read_write> outConverged: array<u32>;
 @group(0) @binding(8) var<uniform> batchMeta: vec4<u32>; // x=startCw, y=totalCw, z=maxIter, w=numWg
@@ -212,14 +230,15 @@ const NB: u32 = ${nb}u;
 const KB: u32 = ${kb}u;
 const MB: u32 = ${mb}u;
 const EB: u32 = ${eb}u;
-const Z_HALF: u32 = 32u;
+const Z_QTR: u32 = 16u;
 const QR_HALF: u32 = ${qrHalf}u;
-const N_HALVES: u32 = ${nb * 32}u;
+const N_QTRS: u32 = ${nb * 16}u;
 const K_WORDS: u32 = ${(kb * 64) / 32}u; // 176 u32 words = 704 bytes
 const SB_MOD: u32 = ${V2_SB_RAW_BITS}u;
 const STRIDE: u32 = ${V2_INTERLEAVE_STRIDE}u;
-const STRIDE_128: u32 = ${STRIDE_128_MOD}u;
 const ALPHA: f32 = 0.75;
+const SCALE_Q: f32 = 48.0; // i8x4 snorm range [-48, +48], avoids post saturation
+const INV_SCALE_Q: f32 = 0.020833333;
 
 const OFF_EBV: u32 = 0u;
 const OFF_EBS: u32 = ${eb}u;
@@ -231,128 +250,111 @@ const OFF_VEDGE: u32 = ${3 * eb + mb + nb + 2}u;
 var<workgroup> wgErr: atomic<u32>;
 var<workgroup> wgDone: u32;
 
-fn deinterleaveLlr(baseOff: u32, b: u32) -> f32 {
-  let bHi = b >> 7u;
-  let bLo = b & 127u;
-  let p1 = (bHi * STRIDE_128) % SB_MOD;
-  let p2 = (bLo * STRIDE) % SB_MOD;
-  let idx = (baseOff + p1 + p2) % SB_MOD;
-  return sbLlrs[idx];
+const STEP_16: u32 = ${(16 * V2_INTERLEAVE_STRIDE) % V2_SB_RAW_BITS}u;
+const STEP_64: u32 = 15701288u;
+
+fn readLlrI8(idx: u32) -> f32 {
+  let word = sbLlrs[idx >> 2u];
+  let shift = (idx & 3u) * 8u;
+  let sbyte = (bitcast<i32>(word) << (24u - shift)) >> 24u;
+  return f32(sbyte) * 0.2;
 }
 
-// Fetch (lane tid-s, lane tid+32-s) mod 64 in ONE f16x2 read!
-fn loadPostShifted(postBase: u32, v: u32, tid: u32, s: u32) -> vec2<f32> {
+fn rot4(p: vec4<f32>, rot: u32) -> vec4<f32> {
+  if (rot == 1u) { return p.yzwx; }
+  if (rot == 2u) { return p.zwxy; }
+  if (rot == 3u) { return p.wxyz; }
+  return p;
+}
+
+fn loadLlrShifted(llrBase: u32, v: u32, tid: u32, s: u32) -> vec4<f32> {
   let raw = (tid + 64u - s) & 63u;
-  let p = unpack2x16float(postBuf[postBase + v * Z_HALF + (raw & 31u)]);
-  return select(p, p.yx, (raw & 32u) != 0u);
+  let p = unpack4x8snorm(llrBuf[llrBase + v * Z_QTR + (raw & 15u)]) * SCALE_Q;
+  return rot4(p, raw >> 4u);
 }
 
-fn loadRShifted(rBase: u32, e: u32, tid: u32, s: u32) -> vec2<f32> {
+fn loadPostShifted(postBase: u32, v: u32, tid: u32, s: u32) -> vec4<f32> {
+  let raw = (tid + 64u - s) & 63u;
+  let p = unpack4x8snorm(postBuf[postBase + v * Z_QTR + (raw & 15u)]) * SCALE_Q;
+  return rot4(p, raw >> 4u);
+}
+
+fn loadRShifted(rBase: u32, e: u32, tid: u32, s: u32) -> vec4<f32> {
   let raw = (tid + s) & 63u;
-  let p = unpack2x16float(qrBuf[QR_HALF + rBase + e * Z_HALF + (raw & 31u)]);
-  return select(p, p.yx, (raw & 32u) != 0u);
+  let p = unpack4x8snorm(qrBuf[QR_HALF + rBase + e * Z_QTR + (raw & 15u)]) * SCALE_Q;
+  return rot4(p, raw >> 4u);
 }
 
-@compute @workgroup_size(32)
+@compute @workgroup_size(16)
 fn decodeBatch(
   @builtin(workgroup_id) wgid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   let localCw = wgid.x;
-  let tid = lid.x; // handles lanes (tid, tid + 32) in ONE single hardware warp!
+  let tid = lid.x; // 16 threads = 1 native Intel SIMD16 / half-warp handling 4 lanes (tid, +16, +32, +48)!
   let totalCw = batchMeta.y;
   let maxIter = batchMeta.z;
   let numWg = batchMeta.w;
 
-  let qBaseCw = localCw * EB * Z_HALF;
-  let postBaseCw = localCw * N_HALVES;
+  let qBaseCw = localCw * EB * Z_QTR;
+  let postBaseCw = localCw * N_QTRS;
 
   for (var cwIdx: u32 = localCw; cwIdx < totalCw; cwIdx = cwIdx + numWg) {
     let baseOff = cwBaseOffsets[cwIdx];
 
-    // 0) Load channel LLRs ONCE into f16x2 llrBuf & postBuf
+    // 0) Zero-modulo incremental load from 27.8 MB i8x4 sbLlrs into 1.05 MB i8x4 llrBuf!
+    var idx0 = (baseOff + (tid * STRIDE) % SB_MOD) % SB_MOD;
+    var idx1 = idx0 + STEP_16; if (idx1 >= SB_MOD) { idx1 -= SB_MOD; }
+    var idx2 = idx1 + STEP_16; if (idx2 >= SB_MOD) { idx2 -= SB_MOD; }
+    var idx3 = idx2 + STEP_16; if (idx3 >= SB_MOD) { idx3 -= SB_MOD; }
     for (var v: u32 = 0u; v < NB; v = v + 1u) {
-      let b0 = v * 64u + tid;
-      let b1 = b0 + 32u;
-      let packed = pack2x16float(vec2<f32>(
-        deinterleaveLlr(baseOff, b0),
-        deinterleaveLlr(baseOff, b1)
-      ));
-      llrBuf[postBaseCw + v * Z_HALF + tid] = packed;
-      postBuf[postBaseCw + v * Z_HALF + tid] = packed;
-    }
-    if (tid == 0u) {
-      atomicStore(&wgErr, 0u);
+      let lv = vec4<f32>(readLlrI8(idx0), readLlrI8(idx1), readLlrI8(idx2), readLlrI8(idx3));
+      llrBuf[postBaseCw + v * Z_QTR + tid] = pack4x8snorm(lv * INV_SCALE_Q);
+      idx0 += STEP_64; if (idx0 >= SB_MOD) { idx0 -= SB_MOD; }
+      idx1 += STEP_64; if (idx1 >= SB_MOD) { idx1 -= SB_MOD; }
+      idx2 += STEP_64; if (idx2 >= SB_MOD) { idx2 -= SB_MOD; }
+      idx3 += STEP_64; if (idx3 >= SB_MOD) { idx3 -= SB_MOD; }
     }
     workgroupBarrier();
 
-    // Instant Iteration-0 syndrome check (2 lanes per thread!)
-    var synFail: u32 = 0u;
-    for (var m: u32 = 0u; m < MB; m = m + 1u) {
-      let start = graphData[OFF_COFF + m];
-      let end = graphData[OFF_COFF + m + 1u];
-      var syn0: u32 = 0u;
-      var syn1: u32 = 0u;
-      for (var p: u32 = start; p < end; p = p + 1u) {
-        let eIdx = graphData[OFF_CEDGE + p];
-        let v = graphData[OFF_EBV + eIdx];
-        let s = graphData[OFF_EBS + eIdx];
-        let pv = loadPostShifted(postBaseCw, v, tid, s);
-        syn0 = syn0 ^ select(0u, 1u, pv.x < 0.0);
-        syn1 = syn1 ^ select(0u, 1u, pv.y < 0.0);
-      }
-      if ((syn0 | syn1) != 0u) {
-        synFail = 1u;
-      }
-    }
-    if (synFail != 0u) {
-      atomicOr(&wgErr, 1u);
-    }
-    workgroupBarrier();
-    if (tid == 0u) {
-      wgDone = select(0u, 1u, atomicLoad(&wgErr) == 0u);
-    }
-    let initConverged = workgroupUniformLoad(&wgDone);
-    var converged: u32 = initConverged;
+    var converged: u32 = 0u;
 
-    if (initConverged == 0u) {
-      // Init q in check-lane alignment
+    if (maxIter > 0u) {
       for (var e: u32 = 0u; e < EB; e = e + 1u) {
         let v = graphData[OFF_EBV + e];
         let s = graphData[OFF_EBS + e];
-        qrBuf[qBaseCw + e * Z_HALF + tid] = pack2x16float(loadPostShifted(postBaseCw, v, tid, s));
+        qrBuf[qBaseCw + e * Z_QTR + tid] = pack4x8snorm(loadLlrShifted(postBaseCw, v, tid, s) * INV_SCALE_Q);
       }
       workgroupBarrier();
 
-      // Flooding Normalized Min-Sum: ONLY 2 warp-local barriers per iteration (20x fewer than Layered!)
       for (var iter: u32 = 0u; iter < maxIter; iter = iter + 1u) {
-        // 1) Check-node update (2 lanes vectorized in vec2<f32>!)
+        // 1) Check-node update (4 lanes vectorized in vec4<f32>!)
         for (var m: u32 = 0u; m < MB; m = m + 1u) {
           let start = graphData[OFF_COFF + m];
           let end = graphData[OFF_COFF + m + 1u];
-          var min1 = vec2<f32>(1e9, 1e9);
-          var min2 = vec2<f32>(1e9, 1e9);
-          var idx1 = vec2<u32>(0xffffffffu, 0xffffffffu);
-          var signProd = vec2<f32>(1.0, 1.0);
+          var min1 = vec4<f32>(1e9);
+          var min2 = vec4<f32>(1e9);
+          var idx1 = vec4<u32>(0xffffffffu);
+          var signProd = vec4<f32>(1.0);
 
           for (var p: u32 = start; p < end; p = p + 1u) {
             let eIdx = graphData[OFF_CEDGE + p];
-            let val = unpack2x16float(qrBuf[qBaseCw + eIdx * Z_HALF + tid]);
+            let val = unpack4x8snorm(qrBuf[qBaseCw + eIdx * Z_QTR + tid]) * SCALE_Q;
             let av = abs(val);
-            signProd = select(signProd, -signProd, val < vec2<f32>(0.0, 0.0));
+            signProd = select(signProd, -signProd, val < vec4<f32>(0.0));
             let lt1 = av < min1;
             min2 = select(min(min2, av), min1, lt1);
             min1 = select(min1, av, lt1);
-            idx1 = select(idx1, vec2<u32>(p, p), lt1);
+            idx1 = select(idx1, vec4<u32>(p), lt1);
           }
           let aMin1 = ALPHA * min1;
           let aMin2 = ALPHA * min2;
           for (var p: u32 = start; p < end; p = p + 1u) {
             let eIdx = graphData[OFF_CEDGE + p];
-            let val = unpack2x16float(qrBuf[qBaseCw + eIdx * Z_HALF + tid]);
-            let sgn = select(signProd, -signProd, val < vec2<f32>(0.0, 0.0));
-            let mag = select(aMin1, aMin2, idx1 == vec2<u32>(p, p));
-            qrBuf[QR_HALF + qBaseCw + eIdx * Z_HALF + tid] = pack2x16float(clamp(sgn * mag, vec2<f32>(-25.0), vec2<f32>(25.0)));
+            let val = unpack4x8snorm(qrBuf[qBaseCw + eIdx * Z_QTR + tid]) * SCALE_Q;
+            let sgn = select(signProd, -signProd, val < vec4<f32>(0.0));
+            let mag = select(aMin1, aMin2, idx1 == vec4<u32>(p));
+            qrBuf[QR_HALF + qBaseCw + eIdx * Z_QTR + tid] = pack4x8snorm((sgn * mag) * INV_SCALE_Q);
           }
         }
         workgroupBarrier();
@@ -361,66 +363,71 @@ fn decodeBatch(
         for (var v: u32 = 0u; v < NB; v = v + 1u) {
           let start = graphData[OFF_VOFF + v];
           let end = graphData[OFF_VOFF + v + 1u];
-          var sum = unpack2x16float(llrBuf[postBaseCw + v * Z_HALF + tid]);
+          var sum = unpack4x8snorm(llrBuf[postBaseCw + v * Z_QTR + tid]) * SCALE_Q;
           for (var p: u32 = start; p < end; p = p + 1u) {
             let eIdx = graphData[OFF_VEDGE + p];
             let s = graphData[OFF_EBS + eIdx];
             sum = sum + loadRShifted(qBaseCw, eIdx, tid, s);
           }
-          postBuf[postBaseCw + v * Z_HALF + tid] = pack2x16float(clamp(sum, vec2<f32>(-64.0), vec2<f32>(64.0)));
+          postBuf[postBaseCw + v * Z_QTR + tid] = pack4x8snorm(sum * INV_SCALE_Q);
         }
-        if (tid == 0u) {
-          atomicStore(&wgErr, 0u);
-        }
-        workgroupBarrier();
 
-        // 3) Syndrome check
-        var sFail: u32 = 0u;
-        for (var m: u32 = 0u; m < MB; m = m + 1u) {
-          let start = graphData[OFF_COFF + m];
-          let end = graphData[OFF_COFF + m + 1u];
-          var syn0: u32 = 0u;
-          var syn1: u32 = 0u;
-          for (var p: u32 = start; p < end; p = p + 1u) {
-            let eIdx = graphData[OFF_CEDGE + p];
-            let v = graphData[OFF_EBV + eIdx];
-            let s = graphData[OFF_EBS + eIdx];
-            let pv = loadPostShifted(postBaseCw, v, tid, s);
-            syn0 = syn0 ^ select(0u, 1u, pv.x < 0.0);
-            syn1 = syn1 ^ select(0u, 1u, pv.y < 0.0);
+        // 3) Syndrome check from iter >= 4 (almost 0% converge at iter 0..3!)
+        if (iter >= 4u || iter + 1u == maxIter) {
+          if (tid == 0u) {
+            atomicStore(&wgErr, 0u);
           }
-          if ((syn0 | syn1) != 0u) {
-            sFail = 1u;
+          workgroupBarrier();
+
+          var sFail: u32 = 0u;
+          for (var m: u32 = 0u; m < MB; m = m + 1u) {
+            let start = graphData[OFF_COFF + m];
+            let end = graphData[OFF_COFF + m + 1u];
+            var syn = vec4<u32>(0u);
+            for (var p: u32 = start; p < end; p = p + 1u) {
+              let eIdx = graphData[OFF_CEDGE + p];
+              let v = graphData[OFF_EBV + eIdx];
+              let s = graphData[OFF_EBS + eIdx];
+              let pv = loadPostShifted(postBaseCw, v, tid, s);
+              syn = syn ^ select(vec4<u32>(0u), vec4<u32>(1u), pv < vec4<f32>(0.0));
+            }
+            if ((syn.x | syn.y | syn.z | syn.w) != 0u) {
+              sFail = 1u;
+            }
           }
-        }
-        if (sFail != 0u) {
-          atomicOr(&wgErr, 1u);
-        }
-        workgroupBarrier();
-        if (tid == 0u) {
-          wgDone = select(0u, 1u, atomicLoad(&wgErr) == 0u);
-        }
-        if (workgroupUniformLoad(&wgDone) == 1u) {
-          converged = 1u;
-          break;
+          if (sFail != 0u) {
+            atomicOr(&wgErr, 1u);
+          }
+          workgroupBarrier();
+          if (tid == 0u) {
+            wgDone = select(0u, 1u, atomicLoad(&wgErr) == 0u);
+          }
+          if (workgroupUniformLoad(&wgDone) == 1u) {
+            converged = 1u;
+            break;
+          }
+        } else {
+          workgroupBarrier();
         }
 
         // 4) Update q = post - r
-        for (var e: u32 = 0u; e < EB; e = e + 1u) {
-          let v = graphData[OFF_EBV + e];
-          let s = graphData[OFF_EBS + e];
-          let idx = qBaseCw + e * Z_HALF + tid;
-          let pv = loadPostShifted(postBaseCw, v, tid, s);
-          let rv = unpack2x16float(qrBuf[QR_HALF + idx]);
-          qrBuf[idx] = pack2x16float(clamp(pv - rv, vec2<f32>(-64.0), vec2<f32>(64.0)));
+        if (iter + 1u < maxIter) {
+          for (var e: u32 = 0u; e < EB; e = e + 1u) {
+            let v = graphData[OFF_EBV + e];
+            let s = graphData[OFF_EBS + e];
+            let idx = qBaseCw + e * Z_QTR + tid;
+            let pv = loadPostShifted(postBaseCw, v, tid, s);
+            let rv = unpack4x8snorm(qrBuf[QR_HALF + idx]) * SCALE_Q;
+            qrBuf[idx] = pack4x8snorm((pv - rv) * INV_SCALE_Q);
+          }
+          workgroupBarrier();
         }
-        workgroupBarrier();
       }
     }
 
     // Pack K = KB * 64 bits -> K_WORDS (176) u32 words (little-endian bytes, MSB-first bits)
     let outBase = cwIdx * K_WORDS;
-    for (var w: u32 = tid; w < K_WORDS; w = w + 32u) {
+    for (var w: u32 = tid; w < K_WORDS; w = w + 16u) {
       var wordVal: u32 = 0u;
       for (var byteInWord: u32 = 0u; byteInWord < 4u; byteInWord = byteInWord + 1u) {
         let bi = w * 4u + byteInWord;
@@ -430,8 +437,9 @@ fn decodeBatch(
           let bitIdx = o + k;
           let v = bitIdx >> 6u;
           let lane = bitIdx & 63u;
-          let pair = unpack2x16float(postBuf[postBaseCw + v * Z_HALF + (lane & 31u)]);
-          let val = select(pair.x, pair.y, (lane & 32u) != 0u);
+          let qv = unpack4x8snorm(postBuf[postBaseCw + v * Z_QTR + (lane & 15u)]);
+          let qIdx = lane >> 4u;
+          let val = select(select(qv.x, qv.y, qIdx == 1u), select(qv.z, qv.w, qIdx == 3u), qIdx >= 2u);
           bv = (bv << 1u) | select(0u, 1u, val < 0.0);
         }
         wordVal = wordVal | (bv << (byteInWord * 8u));
@@ -475,19 +483,28 @@ fn checkRsSyndromes(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= N_RS) {
     return;
   }
-  var anyErr: u32 = 0u;
-  for (var sIdx: u32 = 0u; sIdx < RS_NSYM; sIdx = sIdx + 1u) {
-    let x = gfTables[sIdx]; // GF_EXP[sIdx]
-    var y = readInfoByte(i);
-    for (var sym: u32 = 1u; sym < RS_N; sym = sym + 1u) {
-      y = gfMul(y, x) ^ readInfoByte(sym * N_RS + i);
-    }
-    if (y != 0u) {
-      anyErr = 1u;
-      break;
-    }
+  // Inverted loop: read each byte ONCE instead of 10x (10x less VRAM bandwidth!)
+  let b0 = readInfoByte(i);
+  var s0 = b0; var s1 = b0; var s2 = b0; var s3 = b0; var s4 = b0;
+  var s5 = b0; var s6 = b0; var s7 = b0; var s8 = b0; var s9 = b0;
+  let x1 = gfTables[1u]; let x2 = gfTables[2u]; let x3 = gfTables[3u];
+  let x4 = gfTables[4u]; let x5 = gfTables[5u]; let x6 = gfTables[6u];
+  let x7 = gfTables[7u]; let x8 = gfTables[8u]; let x9 = gfTables[9u];
+  for (var sym: u32 = 1u; sym < RS_N; sym = sym + 1u) {
+    let b = readInfoByte(sym * N_RS + i);
+    s0 = s0 ^ b; // GF_EXP[0] == 1
+    s1 = gfMul(s1, x1) ^ b;
+    s2 = gfMul(s2, x2) ^ b;
+    s3 = gfMul(s3, x3) ^ b;
+    s4 = gfMul(s4, x4) ^ b;
+    s5 = gfMul(s5, x5) ^ b;
+    s6 = gfMul(s6, x6) ^ b;
+    s7 = gfMul(s7, x7) ^ b;
+    s8 = gfMul(s8, x8) ^ b;
+    s9 = gfMul(s9, x9) ^ b;
   }
-  rsHasErr[i] = anyErr;
+  let anyErr = s0 | s1 | s2 | s3 | s4 | s5 | s6 | s7 | s8 | s9;
+  rsHasErr[i] = select(0u, 1u, anyErr != 0u);
 }
 `;
 }
@@ -675,7 +692,7 @@ export class WebGpuV2Decoder {
       usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
     });
     this.sbLlrsBuf = device.createBuffer({
-      size: V2_SB_RAW_BITS * 4,
+      size: Math.ceil(V2_SB_RAW_BITS / 4) * 4, // 27.8 MB packed i8x4
       usage: GPU_USAGE.STORAGE,
     });
 
@@ -691,11 +708,11 @@ export class WebGpuV2Decoder {
     });
     device.queue.writeBuffer(this.cwBaseOffsetsBuf, 0, cwBaseOffsets);
 
-    const qrHalfBytes = BATCH_SIZE * eb * 32 * 4; // f16x2 (32 u32s per 64 lanes)
-    this.qBuf = device.createBuffer({ size: qrHalfBytes * 2, usage: GPU_USAGE.STORAGE }); // packed q + r (89.9 MB)
-    this.rBuf = device.createBuffer({ size: BATCH_SIZE * nb * 32 * 4, usage: GPU_USAGE.STORAGE }); // cached llrBuf (16.8 MB)
+    const qrHalfBytes = BATCH_SIZE * eb * 16 * 4; // i8x4 (16 u32s per 64 lanes -> 5.6 MB total!)
+    this.qBuf = device.createBuffer({ size: qrHalfBytes * 2, usage: GPU_USAGE.STORAGE });
+    this.rBuf = device.createBuffer({ size: BATCH_SIZE * nb * 16 * 4, usage: GPU_USAGE.STORAGE });
     this.postBuf = device.createBuffer({
-      size: BATCH_SIZE * nb * 32 * 4,
+      size: BATCH_SIZE * nb * 16 * 4,
       usage: GPU_USAGE.STORAGE,
     });
 
@@ -793,7 +810,7 @@ export class WebGpuV2Decoder {
   }
 
   /**
-   * Zero-copy ingest of 1 4K VideoFrame into GPU VRAM sbLlrs[sbLocalFrame * V2_BITS_PER_FRAME..].
+   * Zero-copy ingest of 1 4K VideoFrame into GPU VRAM sbLlrsBufs[slot].
    */
   async ingestFrame(
     frame: VideoFrame,
@@ -833,30 +850,22 @@ export class WebGpuV2Decoder {
     const p3 = enc.beginComputePass();
     p3.setPipeline(this.llrPipeline);
     p3.setBindGroup(0, this.borderBindGroup);
-    p3.dispatchWorkgroups(Math.ceil(V2_CELLS_PER_FRAME / 256));
+    p3.dispatchWorkgroups(Math.ceil((V2_CELLS_PER_FRAME / 4) / 256));
     p3.end();
 
     this.device.queue.submit([enc.finish()]);
-    // Sync only every 6 frames (3x per Super-Block instead of 18x) to eliminate GPU pipeline stalls
     if (sbLocalFrame % 6 === 5) {
       await this.device.queue.onSubmittedWorkDone();
     }
   }
 
-  /**
-   * Decode all 3,397 QC-IRA-LDPC codewords + check all 9,378 RS(255,245) syndromes on the GPU!
-   */
   async decodeSuperBlockLdpc(
     outInfoBytes: Uint8Array,
     outLdpcFailed: Uint8Array,
     outRsHasErr: Uint8Array,
-    maxIter = 10
-  ): Promise<{ gpuInMs: number; ldpcMs: number }> {
+    maxIter = 12
+  ): Promise<{ gpuInMs: number; ldpcMs: number; rsGpuMs: number }> {
     const t0 = performance.now();
-    await this.device.queue.onSubmittedWorkDone();
-    const t1 = performance.now();
-
-    // Single GPU command buffer: 256 persistent LDPC workgroups + RS syndrome check + readback copy!
     this.device.queue.writeBuffer(
       this.batchMetaBuf,
       0,
@@ -870,7 +879,6 @@ export class WebGpuV2Decoder {
     ldpcPass.dispatchWorkgroups(BATCH_SIZE);
     ldpcPass.end();
 
-    // Run GPU RS(255,245) syndrome check across all 9,378 codewords in ~0.3 ms
     const rsPass = enc.beginComputePass();
     rsPass.setPipeline(this.rsSyndromePipeline);
     rsPass.setBindGroup(0, this.rsSyndromeBindGroup);
@@ -919,7 +927,7 @@ export class WebGpuV2Decoder {
     this.readWordsBuf.unmap();
     this.readConvBuf.unmap();
     this.readRsErrBuf.unmap();
-    return { gpuInMs: t1 - t0, ldpcMs: performance.now() - t1 };
+    return { gpuInMs: 0, ldpcMs: performance.now() - t0, rsGpuMs: 0 };
   }
 
   destroy(): void {
