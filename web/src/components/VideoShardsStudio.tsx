@@ -198,8 +198,8 @@ export function VideoShardsStudio() {
 
     const manifestKey = getManifestKey(m);
     const totalCount = m.shards.length;
-    const isV2Parallel = m.v === 2 && m.shards[0]?.url?.includes(".m3u8");
-    const workerCount = isV2Parallel ? 3 : m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
+    const isV2Parallel = false; // Single GPUDevice avoids D3D12 multi-device thrashing; 8-segment prefetch saturates network
+    const workerCount = m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
     const buckets: number[][] = Array.from({ length: workerCount }, () => []);
     if (isV2Parallel) {
       for (let wi = 0; wi < workerCount; wi++) buckets[wi] = [0];

@@ -466,17 +466,23 @@ async function decodeV2ShardToOpfs(
       pos = 20;
     }
 
+    const blockTasks: Promise<Uint8Array>[] = [];
     while (vs2zBlocksLeft > 0 && vs2zBuf.byteLength - pos >= 9) {
       const dv = new DataView(vs2zBuf.buffer, vs2zBuf.byteOffset + pos, 9);
       const xformId = dv.getUint8(0);
       const rawLen = dv.getUint32(1, true);
       const compLen = dv.getUint32(5, true);
       if (vs2zBuf.byteLength - pos < 9 + compLen) break;
-      const compSlice = vs2zBuf.subarray(pos + 9, pos + 9 + compLen);
-      const rawBlock = await vs2zDecompressBlock(xformId, rawLen, compSlice);
-      await writer.writeChunk(rawBlock);
+      const compSlice = vs2zBuf.slice(pos + 9, pos + 9 + compLen);
+      blockTasks.push(vs2zDecompressBlock(xformId, rawLen, compSlice));
       pos += 9 + compLen;
       vs2zBlocksLeft--;
+    }
+    if (blockTasks.length > 0) {
+      const rawBlocks = await Promise.all(blockTasks);
+      for (const rawBlock of rawBlocks) {
+        await writer.writeChunk(rawBlock);
+      }
     }
 
     if (pos > 0) {
@@ -853,7 +859,7 @@ async function decodeV2ShardToOpfs(
         }
       }
 
-      const PREFETCH = 3;
+      const PREFETCH = 8;
       const inflight = new Map<number, Promise<ArrayBuffer>>();
       const startFetch = (listIdx: number) => {
         if (listIdx < mySbIndices.length && !inflight.has(listIdx)) {

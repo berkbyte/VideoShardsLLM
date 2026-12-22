@@ -45,7 +45,7 @@ const GPU_USAGE = {
 };
 const GPU_MAP_READ = 0x0001;
 
-const BATCH_SIZE = 128;
+const BATCH_SIZE = 512;
 const STRIDE_128_MOD = Number(
   (BigInt(V2_INTERLEAVE_STRIDE) * BigInt(128)) % BigInt(V2_SB_RAW_BITS)
 );
@@ -815,8 +815,10 @@ export class WebGpuV2Decoder {
     p3.end();
 
     this.device.queue.submit([enc.finish()]);
-    // Wait until externalTexture is consumed before caller closes VideoFrame
-    await this.device.queue.onSubmittedWorkDone();
+    // Sync only every 6 frames (3x per Super-Block instead of 18x) to eliminate GPU pipeline stalls
+    if (sbLocalFrame % 6 === 5) {
+      await this.device.queue.onSubmittedWorkDone();
+    }
   }
 
   /**
