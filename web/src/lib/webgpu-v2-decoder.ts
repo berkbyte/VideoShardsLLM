@@ -45,7 +45,7 @@ const GPU_USAGE = {
 };
 const GPU_MAP_READ = 0x0001;
 
-const BATCH_SIZE = 128; // Persistent L2-cache-resident workgroups (11.2 MB rBuf + 4.2 MB postBuf)
+const BATCH_SIZE = 256; // Persistent workgroups (22.5 MB rBuf + 8.4 MB postBuf)
 const STRIDE_128_MOD = Number(
   (BigInt(V2_INTERLEAVE_STRIDE) * BigInt(128)) % BigInt(V2_SB_RAW_BITS)
 );
@@ -72,13 +72,12 @@ fn sampleBlocks(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let x0 = i32(c) * B;
   let y0 = i32(r) * B;
-  var acc: f32 = 0.0;
-  for (var dy: i32 = 0; dy < B; dy = dy + 1) {
-    for (var dx: i32 = 0; dx < B; dx = dx + 1) {
-      acc += lumaOf(textureLoad(extTex, vec2<i32>(x0 + dx, y0 + dy)));
-    }
-  }
-  blockLuma[r * COLS + c] = acc * 0.0625;
+  // Sample 2x2 inner core of each 4x4 block (4x fewer texture_external loads + less block-edge ringing!)
+  let s0 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 1)));
+  let s1 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 2, y0 + 1)));
+  let s2 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 2)));
+  let s3 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 2, y0 + 2)));
+  blockLuma[r * COLS + c] = (s0 + s1 + s2 + s3) * 0.25;
 }
 `;
 }
@@ -298,10 +297,8 @@ fn decodeBatch(
       }
       workgroupBarrier();
 
-      var qLocal: array<f32, 16>;
-
       for (var iter: u32 = 0u; iter < maxIter; iter = iter + 1u) {
-        // Layered check-block schedule with register-cached qLocal (50% fewer VRAM reads!)
+        // Layered check-block schedule (no dynamic local array -> zero DXC register spill!)
         for (var m: u32 = 0u; m < MB; m = m + 1u) {
           let start = graphData[OFF_COFF + m];
           let end = graphData[OFF_COFF + m + 1u];
@@ -315,7 +312,6 @@ fn decodeBatch(
             let v = graphData[OFF_EBV + eIdx];
             let s = graphData[OFF_EBS + eIdx];
             let qVal = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)] - rBuf[rBaseCw + eIdx * Z + z];
-            qLocal[p - start] = qVal;
             let av = abs(qVal);
             if (qVal < 0.0) { signProd = -signProd; }
             if (av < min1) {
@@ -334,10 +330,11 @@ fn decodeBatch(
             let v = graphData[OFF_EBV + eIdx];
             let s = graphData[OFF_EBS + eIdx];
             let pIdx = postBaseCw + v * Z + ((z - s) & Z_MASK);
-            let qVal = qLocal[p - start];
+            let rIdx = rBaseCw + eIdx * Z + z;
+            let qVal = postBuf[pIdx] - rBuf[rIdx];
             let sgn = select(signProd, -signProd, qVal < 0.0);
             let rNew = clamp(sgn * select(aMin1, aMin2, p == idx1), -25.0, 25.0);
-            rBuf[rBaseCw + eIdx * Z + z] = rNew;
+            rBuf[rIdx] = rNew;
             postBuf[pIdx] = clamp(qVal + rNew, -64.0, 64.0);
           }
           workgroupBarrier();
@@ -806,9 +803,13 @@ export class WebGpuV2Decoder {
     outInfoBytes: Uint8Array,
     outLdpcFailed: Uint8Array,
     outRsHasErr: Uint8Array,
-    maxIter = 8
-  ): Promise<void> {
-    // Single GPU command buffer: 128 persistent L2-resident LDPC workgroups + RS syndrome check + readback copy!
+    maxIter = 10
+  ): Promise<{ gpuInMs: number; ldpcMs: number }> {
+    const t0 = performance.now();
+    await this.device.queue.onSubmittedWorkDone();
+    const t1 = performance.now();
+
+    // Single GPU command buffer: 256 persistent LDPC workgroups + RS syndrome check + readback copy!
     this.device.queue.writeBuffer(
       this.batchMetaBuf,
       0,
@@ -871,6 +872,7 @@ export class WebGpuV2Decoder {
     this.readWordsBuf.unmap();
     this.readConvBuf.unmap();
     this.readRsErrBuf.unmap();
+    return { gpuInMs: t1 - t0, ldpcMs: performance.now() - t1 };
   }
 
   destroy(): void {

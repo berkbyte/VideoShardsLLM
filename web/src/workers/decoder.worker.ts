@@ -541,9 +541,13 @@ async function decodeV2ShardToOpfs(
 
   const processSuperBlock = async (sbIdxForBlock: number, netMs = 0, vidMs = 0) => {
     const tLdpc0 = performance.now();
+    let gpuInMs = 0;
+    let ldpcMs = 0;
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
-      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 8);
+      const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 10);
+      gpuInMs = gTim.gpuInMs;
+      ldpcMs = gTim.ldpcMs;
     } else if (qc && sbLlrs && cwLlr) {
       rsHasErr.fill(1);
       for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
@@ -555,6 +559,7 @@ async function decodeV2ShardToOpfs(
         const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 20, 0.75);
         ldpcFailed[cwIdx] = ok ? 0 : 1;
       }
+      ldpcMs = performance.now() - tLdpc0;
     }
     const tLdpc1 = performance.now();
 
@@ -600,7 +605,7 @@ async function decodeV2ShardToOpfs(
       );
     }
     const tVs2z1 = performance.now();
-    lastTimingNote = `SB#${sbIdxForBlock}: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · ldpc ${Math.round(tLdpc1 - tLdpc0)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
+    lastTimingNote = `SB#${sbIdxForBlock}: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · gpuIn ${Math.round(gpuInMs)}ms · ldpc ${Math.round(ldpcMs)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
   };
 
   let isPerSegmentHls = false;
