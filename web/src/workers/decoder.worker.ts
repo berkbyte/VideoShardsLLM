@@ -687,7 +687,7 @@ async function decodeV2ShardToOpfs(
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < retries; attempt++) {
         try {
-          const r = await fetch(url, { mode: "cors" });
+          const r = await fetch(url, { mode: "cors", referrerPolicy: "no-referrer" });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return await r.arrayBuffer();
         } catch (err) {
@@ -788,7 +788,7 @@ async function decodeV2ShardToOpfs(
     };
 
     if (isHls) {
-      const m3u8Resp = await fetch(shard.url, { mode: "cors" });
+      const m3u8Resp = await fetch(shard.url, { mode: "cors", referrerPolicy: "no-referrer" });
       if (!m3u8Resp.ok) {
         throw new Error(`Failed to fetch v2 HLS playlist: HTTP ${m3u8Resp.status}`);
       }

@@ -37,7 +37,8 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   title: "VideoShardsLLM — AI Stored Inside X Videos, Zero Installs",
   description:
-    "No app install, no downloads to your disk, no external model server. Qwen3-1.7B streams directly from X videos via WebCodecs and runs right in your browser on desktop & mobile.",
+    "No app install, no external model server. Qwen3-4B-Instruct (single 4K X video) and Qwen3-1.7B stream directly from X via WebCodecs + WebGPU right in your browser.",
+  referrer: "no-referrer",
 };
 
 export default function RootLayout({
