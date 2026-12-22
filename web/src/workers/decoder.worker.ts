@@ -405,6 +405,7 @@ async function decodeV2ShardToOpfs(
   const cwLlr = gpuV2 ? null : new Float32Array(V2_LDPC_N);
   const infoBytes = new Uint8Array(V2_SB_INFO_BYTES);
   const ldpcFailed = new Uint8Array(V2_N_LDPC_PER_SB);
+  const rsHasErr = new Uint8Array(V2_N_RS_PER_SB);
   const rsCw = new Uint8Array(V2_RS_NSIZE);
   const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
 
@@ -480,8 +481,9 @@ async function decodeV2ShardToOpfs(
   const processSuperBlock = async () => {
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
-      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, 35);
+      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 35);
     } else if (qc && sbLlrs && cwLlr) {
+      rsHasErr.fill(1);
       for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
         const baseI = cwIdx * V2_LDPC_N;
         for (let b = 0; b < V2_LDPC_N; b++) {
@@ -493,9 +495,16 @@ async function decodeV2ShardToOpfs(
       }
     }
 
-    // 2) Outer Syndrome-Guided Erasure RS(255, 245)
+    // 2) Outer Syndrome-Guided Erasure RS(255, 245) — GPU already verified 0-syndrome codewords!
     let outPos = 0;
     for (let i = 0; i < V2_N_RS_PER_SB; i++) {
+      if (gpuV2 && rsHasErr[i] === 0) {
+        for (let sym = 0; sym < V2_RS_K; sym++) {
+          sbOut[outPos + sym] = infoBytes[sym * V2_N_RS_PER_SB + i];
+        }
+        outPos += V2_RS_K;
+        continue;
+      }
       const erasePos: number[] = [];
       for (let sym = 0; sym < V2_RS_NSIZE; sym++) {
         const flatPos = sym * V2_N_RS_PER_SB + i;
@@ -729,8 +738,8 @@ async function decodeV2ShardToOpfs(
       if (decodeError) throw decodeError;
       ensureDecoderConfigured();
 
-      // Stream 3-second fMP4 (.m4s) segments with 4-segment lookahead prefetch
-      const PREFETCH = 4;
+      // Stream 3-second fMP4 (.m4s) segments with 8-segment lookahead prefetch
+      const PREFETCH = 8;
       const inflight = new Map<number, Promise<ArrayBuffer>>();
       const startFetch = (idx: number) => {
         if (idx < segUrls.length && !inflight.has(idx)) {

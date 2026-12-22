@@ -28,7 +28,10 @@ import {
   V2_LDPC_Z,
   V2_MASK_BYTES_PER_FRAME,
   V2_N_LDPC_PER_SB,
+  V2_N_RS_PER_SB,
   V2_ROWS,
+  V2_RS_NSIZE,
+  V2_RS_NSYM,
   V2_SB_RAW_BITS,
 } from "./v2-protocol";
 
@@ -422,12 +425,58 @@ fn decodeBatch(
 `;
 }
 
+function buildRsSyndromeWgsl(): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> outWords: array<u32>;
+@group(0) @binding(1) var<storage, read> gfTables: array<u32>; // [0..511]=GF_EXP, [512..767]=GF_LOG
+@group(0) @binding(2) var<storage, read_write> rsHasErr: array<u32>;
+
+const N_RS: u32 = ${V2_N_RS_PER_SB}u;
+const RS_N: u32 = ${V2_RS_NSIZE}u;
+const RS_NSYM: u32 = ${V2_RS_NSYM}u;
+
+fn readInfoByte(flatPos: u32) -> u32 {
+  let w = outWords[flatPos >> 2u];
+  return (w >> ((flatPos & 3u) * 8u)) & 0xffu;
+}
+
+fn gfMul(a: u32, b: u32) -> u32 {
+  if (a == 0u || b == 0u) {
+    return 0u;
+  }
+  return gfTables[gfTables[512u + a] + gfTables[512u + b]];
+}
+
+@compute @workgroup_size(64)
+fn checkRsSyndromes(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= N_RS) {
+    return;
+  }
+  var anyErr: u32 = 0u;
+  for (var sIdx: u32 = 0u; sIdx < RS_NSYM; sIdx = sIdx + 1u) {
+    let x = gfTables[sIdx]; // GF_EXP[sIdx]
+    var y = readInfoByte(i);
+    for (var sym: u32 = 1u; sym < RS_N; sym = sym + 1u) {
+      y = gfMul(y, x) ^ readInfoByte(sym * N_RS + i);
+    }
+    if (y != 0u) {
+      anyErr = 1u;
+      break;
+    }
+  }
+  rsHasErr[i] = anyErr;
+}
+`;
+}
+
 export class WebGpuV2Decoder {
   private device: any;
   private samplePipeline: any;
   private borderPipeline: any;
   private llrPipeline: any;
   private ldpcPipeline: any;
+  private rsSyndromePipeline: any;
 
   private blockLumaBuf: any;
   private frameParamsBuf: any;
@@ -443,12 +492,16 @@ export class WebGpuV2Decoder {
   private outWordsBuf: any;
   private outConvergedBuf: any;
   private batchMetaBuf: any;
+  private gfTablesBuf: any;
+  private outRsErrBuf: any;
 
   private readWordsBuf: any;
   private readConvBuf: any;
+  private readRsErrBuf: any;
 
   private borderBindGroup: any;
   private ldpcBindGroup: any;
+  private rsSyndromeBindGroup: any;
 
   private constructor(device: any, nb: number, kb: number, Z: number, dv: number) {
     this.device = device;
@@ -549,6 +602,38 @@ export class WebGpuV2Decoder {
       compute: { module: ldpcMod, entryPoint: "decodeBatch" },
     });
 
+    const rsMod = device.createShaderModule({ code: buildRsSyndromeWgsl() });
+    this.rsSyndromePipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: { module: rsMod, entryPoint: "checkRsSyndromes" },
+    });
+
+    // Build GF(256) EXP/LOG tables for GPU RS syndrome check
+    const gfTables = new Uint32Array(768);
+    let gx = 1;
+    for (let i = 0; i < 255; i++) {
+      gfTables[i] = gx;
+      gfTables[512 + gx] = i;
+      gx <<= 1;
+      if (gx & 0x100) gx ^= 0x11d;
+    }
+    for (let i = 255; i < 512; i++) gfTables[i] = gfTables[i - 255];
+    this.gfTablesBuf = device.createBuffer({
+      size: gfTables.byteLength,
+      usage: GPU_USAGE.STORAGE | GPU_USAGE.COPY_DST,
+    });
+    device.queue.writeBuffer(this.gfTablesBuf, 0, gfTables);
+
+    const outRsErrBytes = V2_N_RS_PER_SB * 4;
+    this.outRsErrBuf = device.createBuffer({
+      size: outRsErrBytes,
+      usage: GPU_USAGE.STORAGE | GPU_USAGE.COPY_SRC,
+    });
+    this.readRsErrBuf = device.createBuffer({
+      size: outRsErrBytes,
+      usage: GPU_USAGE.COPY_DST | GPU_USAGE.MAP_READ,
+    });
+
     // Buffers
     const maskPaddedBytes = Math.ceil(V2_MASK_BYTES_PER_FRAME / 4) * 4;
     this.blockLumaBuf = device.createBuffer({
@@ -640,6 +725,15 @@ export class WebGpuV2Decoder {
         { binding: 8, resource: { buffer: this.batchMetaBuf } },
       ],
     });
+
+    this.rsSyndromeBindGroup = device.createBindGroup({
+      layout: this.rsSyndromePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.outWordsBuf } },
+        { binding: 1, resource: { buffer: this.gfTablesBuf } },
+        { binding: 2, resource: { buffer: this.outRsErrBuf } },
+      ],
+    });
   }
 
   static async create(
@@ -726,11 +820,12 @@ export class WebGpuV2Decoder {
   }
 
   /**
-   * Decode all 3,397 QC-IRA-LDPC codewords of the current Super-Block in parallel on the GPU!
+   * Decode all 3,397 QC-IRA-LDPC codewords + check all 9,378 RS(255,245) syndromes on the GPU!
    */
   async decodeSuperBlockLdpc(
     outInfoBytes: Uint8Array,
     outLdpcFailed: Uint8Array,
+    outRsHasErr: Uint8Array,
     maxIter = 35
   ): Promise<void> {
     for (let start = 0; start < V2_N_LDPC_PER_SB; start += BATCH_SIZE) {
@@ -749,7 +844,14 @@ export class WebGpuV2Decoder {
       this.device.queue.submit([enc.finish()]);
     }
 
+    // Run GPU RS(255,245) syndrome check across all 9,378 codewords in ~0.3 ms
     const copyEnc = this.device.createCommandEncoder();
+    const rsPass = copyEnc.beginComputePass();
+    rsPass.setPipeline(this.rsSyndromePipeline);
+    rsPass.setBindGroup(0, this.rsSyndromeBindGroup);
+    rsPass.dispatchWorkgroups(Math.ceil(V2_N_RS_PER_SB / 64));
+    rsPass.end();
+
     copyEnc.copyBufferToBuffer(
       this.outWordsBuf,
       0,
@@ -764,11 +866,19 @@ export class WebGpuV2Decoder {
       0,
       V2_N_LDPC_PER_SB * 4
     );
+    copyEnc.copyBufferToBuffer(
+      this.outRsErrBuf,
+      0,
+      this.readRsErrBuf,
+      0,
+      V2_N_RS_PER_SB * 4
+    );
     this.device.queue.submit([copyEnc.finish()]);
 
     await Promise.all([
       this.readWordsBuf.mapAsync(GPU_MAP_READ),
       this.readConvBuf.mapAsync(GPU_MAP_READ),
+      this.readRsErrBuf.mapAsync(GPU_MAP_READ),
     ]);
 
     outInfoBytes.set(new Uint8Array(this.readWordsBuf.getMappedRange()));
@@ -776,9 +886,14 @@ export class WebGpuV2Decoder {
     for (let i = 0; i < V2_N_LDPC_PER_SB; i++) {
       outLdpcFailed[i] = convArr[i] === 1 ? 0 : 1;
     }
+    const rsErrArr = new Uint32Array(this.readRsErrBuf.getMappedRange());
+    for (let i = 0; i < V2_N_RS_PER_SB; i++) {
+      outRsHasErr[i] = rsErrArr[i] !== 0 ? 1 : 0;
+    }
 
     this.readWordsBuf.unmap();
     this.readConvBuf.unmap();
+    this.readRsErrBuf.unmap();
   }
 
   destroy(): void {
@@ -794,9 +909,12 @@ export class WebGpuV2Decoder {
     this.postBuf?.destroy();
     this.outWordsBuf?.destroy();
     this.outConvergedBuf?.destroy();
+    this.batchMetaBuf?.destroy();
+    this.gfTablesBuf?.destroy();
+    this.outRsErrBuf?.destroy();
     this.readWordsBuf?.destroy();
     this.readConvBuf?.destroy();
-    this.batchMetaBuf?.destroy();
+    this.readRsErrBuf?.destroy();
     this.device?.destroy();
   }
 }

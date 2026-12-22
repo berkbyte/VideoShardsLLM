@@ -532,19 +532,31 @@ export function VideoShardsStudio() {
               {selectedModel.tweetSummary}
             </p>
 
-            {/* Real X Video Preview Player */}
+            {/* Real X Video Preview Player (paused during active decode to preserve 100% NVDEC & bandwidth) */}
             <div className="relative overflow-hidden rounded-xl border border-[#14171F]/15 bg-[#0F1117] aspect-video">
               {activeVideoUrl ? (
                 <>
-                  <video
-                    key={activeVideoUrl}
-                    src={activeVideoUrl}
-                    autoPlay
-                    loop
-                    muted
-                    playsInline
-                    className="h-full w-full object-cover opacity-95"
-                  />
+                  {phase === "decoding" ? (
+                    <div className="flex h-full flex-col items-center justify-center p-4 text-center">
+                      <div className="mb-2 inline-flex items-center gap-2 rounded-full bg-[#10B981]/15 border border-[#10B981]/30 px-3 py-1 text-[11px] font-mono font-semibold text-[#34D399]">
+                        <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
+                        STREAMING DIRECTLY INTO WEBGPU
+                      </div>
+                      <p className="text-xs text-[#9CA3AF] max-w-xs">
+                        Preview paused while decoding so 100% of your GPU hardware decoder &amp; network bandwidth go to model weights.
+                      </p>
+                    </div>
+                  ) : (
+                    <video
+                      key={activeVideoUrl}
+                      src={activeVideoUrl}
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      className="h-full w-full object-cover opacity-95"
+                    />
+                  )}
                   <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent p-2.5 flex items-center justify-between text-[11px] text-white">
                     <span className="inline-flex items-center gap-1.5 font-mono">
                       <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
@@ -688,7 +700,11 @@ export function VideoShardsStudio() {
                   <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
                     <div className="text-[10px] text-[#6B7280]">Decode Speed</div>
                     <div className="font-mono font-bold text-[#059669]">
-                      {decodeFps > 0 ? `${decodeFps} fps` : instantBoot ? "OPFS" : "..."}
+                      {decodeFps > 0
+                        ? `${decodeFps} fps · ${((decodeFps * (activeManifest?.v === 2 ? 124.6 : 3.0)) / 1024).toFixed(2)} MB/s`
+                        : instantBoot
+                          ? "OPFS"
+                          : "..."}
                     </div>
                   </div>
                   <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
