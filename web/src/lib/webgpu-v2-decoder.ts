@@ -233,6 +233,7 @@ const OFF_VOFF: u32 = ${3 * eb + mb + 1}u;
 const OFF_VEDGE: u32 = ${3 * eb + mb + nb + 2}u;
 
 var<workgroup> wgErr: atomic<u32>;
+var<workgroup> wgDone: u32;
 
 fn deinterleaveLlr(baseOff: u32, b: u32) -> f32 {
   let bHi = b >> 7u;
@@ -290,10 +291,13 @@ fn decodeBatch(
     atomicOr(&wgErr, 1u);
   }
   workgroupBarrier();
+  if (z == 0u) {
+    wgDone = select(0u, 1u, atomicLoad(&wgErr) == 0u);
+  }
+  let initConverged = workgroupUniformLoad(&wgDone);
+  var converged: u32 = initConverged;
 
-  var converged: u32 = select(0u, 1u, atomicLoad(&wgErr) == 0u);
-
-  if (converged == 0u) {
+  if (initConverged == 0u) {
     // Initialize q in check-lane alignment
     for (var e: u32 = 0u; e < EB; e = e + 1u) {
       let v = graphData[OFF_EBV + e];
@@ -375,8 +379,10 @@ fn decodeBatch(
         atomicOr(&wgErr, 1u);
       }
       workgroupBarrier();
-
-      if (atomicLoad(&wgErr) == 0u) {
+      if (z == 0u) {
+        wgDone = select(0u, 1u, atomicLoad(&wgErr) == 0u);
+      }
+      if (workgroupUniformLoad(&wgDone) == 1u) {
         converged = 1u;
         break;
       }
@@ -654,8 +660,18 @@ export class WebGpuV2Decoder {
           maxStorageBufferBindingSize: Math.min(maxBuf, 134217728),
         },
       });
-      return new WebGpuV2Decoder(device, nb, kb, Z, dv);
-    } catch {
+      // Validate shader modules asynchronously so any WGSL error cleanly falls back to CPU
+      device.pushErrorScope?.("validation");
+      const inst = new WebGpuV2Decoder(device, nb, kb, Z, dv);
+      const valErr = await device.popErrorScope?.();
+      if (valErr) {
+        console.warn("[WebGpuV2Decoder] Validation error, falling back to CPU:", valErr.message);
+        inst.destroy();
+        return null;
+      }
+      return inst;
+    } catch (err) {
+      console.warn("[WebGpuV2Decoder] Init failed, falling back to CPU:", err);
       return null;
     }
   }
