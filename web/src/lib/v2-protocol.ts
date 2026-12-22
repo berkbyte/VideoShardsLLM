@@ -225,8 +225,46 @@ export class V2QcLdpcDecoder {
     const post = this.post;
     const hard = this.hard;
 
-    // Initialize q in check-lane alignment: q[e*Z + z] = llr[v*Z + (z - s) & (Z-1)]
     const zMask = Z - 1;
+
+    // 0) Instant Iteration-0 hard-decision syndrome check (skips all BP passes on clean codewords!)
+    for (let i = 0; i < this.N; i++) {
+      hard[i] = llr[i] < 0 ? 1 : 0;
+    }
+    let clean = true;
+    for (let m = 0; m < this.mb && clean; m++) {
+      const start = this.cOffsets[m];
+      const end = this.cOffsets[m + 1];
+      for (let z = 0; z < Z; z++) {
+        let syn = 0;
+        for (let p = start; p < end; p++) {
+          const eIdx = this.cEdges[p];
+          syn ^= hard[this.ebV[eIdx] * Z + ((z - this.ebS[eIdx]) & zMask)];
+        }
+        if (syn !== 0) {
+          clean = false;
+          break;
+        }
+      }
+    }
+    if (clean) {
+      const kBytes = this.K >>> 3;
+      for (let bi = 0; bi < kBytes; bi++) {
+        const o = bi << 3;
+        outBytes[outOffset + bi] =
+          (hard[o] << 7) |
+          (hard[o + 1] << 6) |
+          (hard[o + 2] << 5) |
+          (hard[o + 3] << 4) |
+          (hard[o + 4] << 3) |
+          (hard[o + 5] << 2) |
+          (hard[o + 6] << 1) |
+          hard[o + 7];
+      }
+      return true;
+    }
+
+    // Initialize q in check-lane alignment: q[e*Z + z] = llr[v*Z + (z - s) & (Z-1)]
     for (let e = 0; e < Eb; e++) {
       const vBase = this.ebV[e] * Z;
       const s = this.ebS[e];

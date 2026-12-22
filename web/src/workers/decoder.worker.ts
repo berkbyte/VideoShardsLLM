@@ -29,6 +29,7 @@ import {
   vs2zDecompressBlock,
 } from "../lib/v2-protocol";
 import { WebGpuFrameExtractor } from "../lib/webgpu-decoder";
+import { WebGpuV2Decoder } from "../lib/webgpu-v2-decoder";
 import type {
   DecoderWorkerOutMessage,
   ManifestShardEntry,
@@ -397,10 +398,11 @@ async function decodeV2ShardToOpfs(
   const rsNsym = manifest.codec.rs ?? V2_RS_NSYM;
   const stride = manifest.codec.stride ?? V2_INTERLEAVE_STRIDE;
 
-  const qc = new V2QcLdpcDecoder(ldpcNb, ldpcKb, ldpcZ, 3);
-  const kBytes = qc.K >>> 3;
-  const sbLlrs = new Float32Array(V2_SB_RAW_BITS);
-  const cwLlr = new Float32Array(V2_LDPC_N);
+  const gpuV2 = await WebGpuV2Decoder.create(ldpcNb, ldpcKb, ldpcZ, 3);
+  const qc = gpuV2 ? null : new V2QcLdpcDecoder(ldpcNb, ldpcKb, ldpcZ, 3);
+  const kBytes = (ldpcKb * ldpcZ) >>> 3;
+  const sbLlrs = gpuV2 ? null : new Float32Array(V2_SB_RAW_BITS);
+  const cwLlr = gpuV2 ? null : new Float32Array(V2_LDPC_N);
   const infoBytes = new Uint8Array(V2_SB_INFO_BYTES);
   const ldpcFailed = new Uint8Array(V2_N_LDPC_PER_SB);
   const rsCw = new Uint8Array(V2_RS_NSIZE);
@@ -476,15 +478,19 @@ async function decodeV2ShardToOpfs(
   };
 
   const processSuperBlock = async () => {
-    // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords
-    for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
-      const baseI = cwIdx * V2_LDPC_N;
-      for (let b = 0; b < V2_LDPC_N; b++) {
-        const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
-        cwLlr[b] = sbLlrs[idx];
+    // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
+    if (gpuV2) {
+      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, 35);
+    } else if (qc && sbLlrs && cwLlr) {
+      for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
+        const baseI = cwIdx * V2_LDPC_N;
+        for (let b = 0; b < V2_LDPC_N; b++) {
+          const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
+          cwLlr[b] = sbLlrs[idx];
+        }
+        const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 35, 0.75);
+        ldpcFailed[cwIdx] = ok ? 0 : 1;
       }
-      const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 35, 0.75);
-      ldpcFailed[cwIdx] = ok ? 0 : 1;
     }
 
     // 2) Outer Syndrome-Guided Erasure RS(255, 245)
@@ -522,23 +528,27 @@ async function decodeV2ShardToOpfs(
       try {
         const curIdx = framesSeen++;
         if (curIdx >= warmupFrames && vs2zReceived < vs2zExpected) {
-          const neededSize = frame.allocationSize();
-          if (reusableFrameBuf.byteLength < neededSize) {
-            reusableFrameBuf = new Uint8Array(neededSize);
-          }
-          const layout = await frame.copyTo(reusableFrameBuf);
-          const yStride = layout[0]?.stride ?? frame.codedWidth;
-          const yOffset = layout[0]?.offset ?? 0;
-          const ySlice = reusableFrameBuf.subarray(yOffset);
-
           const payloadFidx = curIdx - warmupFrames;
-          extractV2FrameLlrsFromYPlane(
-            ySlice,
-            yStride,
-            payloadFidx,
-            sbLlrs,
-            sbLocalFrame * V2_BITS_PER_FRAME
-          );
+          if (gpuV2) {
+            await gpuV2.ingestFrame(frame, payloadFidx, sbLocalFrame);
+          } else if (sbLlrs) {
+            const neededSize = frame.allocationSize();
+            if (reusableFrameBuf.byteLength < neededSize) {
+              reusableFrameBuf = new Uint8Array(neededSize);
+            }
+            const layout = await frame.copyTo(reusableFrameBuf);
+            const yStride = layout[0]?.stride ?? frame.codedWidth;
+            const yOffset = layout[0]?.offset ?? 0;
+            const ySlice = reusableFrameBuf.subarray(yOffset);
+
+            extractV2FrameLlrsFromYPlane(
+              ySlice,
+              yStride,
+              payloadFidx,
+              sbLlrs,
+              sbLocalFrame * V2_BITS_PER_FRAME
+            );
+          }
           sbLocalFrame++;
 
           if (sbLocalFrame === sbFrames) {
@@ -563,7 +573,7 @@ async function decodeV2ShardToOpfs(
             rsCorrectedBytes: totalRsCorrected,
             verifiedShards: verifiedSoFar,
             cachedShards: cachedSoFar,
-            decodeBackend: "cpu",
+            decodeBackend: gpuV2 ? "webgpu" : "cpu",
           });
         }
       } catch (err) {
@@ -719,8 +729,8 @@ async function decodeV2ShardToOpfs(
       if (decodeError) throw decodeError;
       ensureDecoderConfigured();
 
-      // Stream 3-second fMP4 (.m4s) segments with 2-segment lookahead prefetch
-      const PREFETCH = 2;
+      // Stream 3-second fMP4 (.m4s) segments with 4-segment lookahead prefetch
+      const PREFETCH = 4;
       const inflight = new Map<number, Promise<ArrayBuffer>>();
       const startFetch = (idx: number) => {
         if (idx < segUrls.length && !inflight.has(idx)) {
@@ -759,6 +769,7 @@ async function decodeV2ShardToOpfs(
     }
     if (decodeError) throw decodeError;
   } finally {
+    gpuV2?.destroy();
     await writer.close();
   }
 
