@@ -1047,7 +1047,7 @@ async function decodeV2ShardToOpfs(
           const windowMs = sbTimes.reduce((a, b) => a + b, 0);
           const rollingFps = Math.round(((sbTimes.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10;
 
-          if (now - lastProgressMs > 200 || listIdx + 1 === mySbIndices.length) {
+          if (now - lastProgressMs > 750 || listIdx + 1 === mySbIndices.length) {
             lastProgressMs = now;
             post({
               type: "progress",

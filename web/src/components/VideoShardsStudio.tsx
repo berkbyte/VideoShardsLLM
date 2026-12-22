@@ -443,8 +443,8 @@ export function VideoShardsStudio() {
 
   return (
     <div className="min-h-screen bg-[#FAF8F4] text-[#14171F] flex flex-col">
-      {/* Compact Top Navigation Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]/90 backdrop-blur-md">
+      {/* Compact Top Navigation Bar (solid bg avoids GPU backdrop-blur repaints during decode) */}
+      <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#14171F] text-white">
@@ -593,14 +593,20 @@ export function VideoShardsStudio() {
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={selectedModel.previewGif}
+                src={
+                  phase === "decoding"
+                    ? selectedModel.previewGif.replace(".gif", "-static.png")
+                    : selectedModel.previewGif
+                }
                 alt={`${selectedModel.name} encoded video signal preview`}
                 style={{ imageRendering: "pixelated" }}
                 className="h-full w-full object-cover opacity-90 group-hover:opacity-100 transition"
               />
               <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-2.5 flex items-center justify-between text-[11px] text-white">
                 <span className="inline-flex items-center gap-1.5 font-mono">
-                  <span className="h-2 w-2 rounded-full bg-[#10B981] animate-pulse" />
+                  <span
+                    className={`h-2 w-2 rounded-full bg-[#10B981] ${phase === "decoding" ? "" : "animate-pulse"}`}
+                  />
                   {activeManifest?.v === 2
                     ? "4K PAM-8 SIGNAL · 3840×2160"
                     : `1080P LUMA SHARD #${activeShardIdx + 1}/${activeManifest?.shards.length || 28}`}
@@ -723,7 +729,7 @@ export function VideoShardsStudio() {
                 </div>
                 <div className="mt-2.5 h-3 w-full overflow-hidden rounded-full bg-[#E5E0D5]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-[#2563EB] to-[#059669] transition-all duration-300"
+                    className="h-full rounded-full bg-gradient-to-r from-[#2563EB] to-[#059669]"
                     style={{ width: `${Math.max(4, progressPct)}%` }}
                   />
                 </div>
