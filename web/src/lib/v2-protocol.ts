@@ -11,6 +11,7 @@
  *  - Streaming VS2Z Adaptive Byte-Shuffle (raw / stride-2 / stride-4) + native DecompressionStream('deflate')
  */
 
+import { unzlibSync } from "fflate";
 import { prngMask } from "./protocol";
 
 export const V2_WIDTH = 3840;
@@ -642,35 +643,14 @@ function computeBitLlr(m: number, s0: number[], s1: number[], inv2Var: number): 
 }
 
 /**
- * Decompress a single VS2Z block using native browser DecompressionStream('deflate') + unshuffle!
+ * Decompress a single VS2Z block using synchronous fflate.unzlibSync (zero Blink stream backpressure stalls!) + unshuffle.
  */
 export async function vs2zDecompressBlock(
   xformId: number,
   rawLen: number,
   compSlice: Uint8Array
 ): Promise<Uint8Array> {
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  const copy = new Uint8Array(compSlice.byteLength);
-  copy.set(compSlice);
-  writer.write(copy);
-  writer.close();
-
-  const reader = ds.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let tot = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    tot += value.byteLength;
-  }
-  const decomp = new Uint8Array(tot);
-  let off = 0;
-  for (const ch of chunks) {
-    decomp.set(ch, off);
-    off += ch.byteLength;
-  }
+  const decomp = unzlibSync(compSlice);
 
   if (xformId === 0) return decomp;
   const stride = xformId === 1 ? 2 : xformId === 2 ? 4 : 0;

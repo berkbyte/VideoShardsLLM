@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@huggingface/transformers": "^3.4.0",
+    "fflate": "^0.8.4",
     "mp4box": "^0.5.4",
     "next": "^15.2.0",
     "react": "^19.0.0",
