@@ -26,7 +26,7 @@ const EXHIBITS: ExhibitItem[] = [
     tweetUrl: "https://x.com/besiktaspokemon/status/2135162400349262301",
     handle: "@besiktaspokemon",
     manifestUrl: "/v2/manifest.json",
-    previewGif: "/previews/v2-4k.gif",
+    previewGif: "/previews/v2-4k.jpg",
     specs: [
       { label: "Resolution", value: "3840×2160 @ 6 fps" },
       { label: "Modulation", value: "4×4 Gray PAM-8" },
@@ -46,7 +46,7 @@ const EXHIBITS: ExhibitItem[] = [
     tweetUrl: "https://x.com/besiktaspokemon/status/2134327925553971459",
     handle: "@besiktaspokemon",
     manifestUrl: "/prod/manifest.json",
-    previewGif: "/previews/v1-1080p.gif",
+    previewGif: "/previews/v1-1080p.jpg",
     specs: [
       { label: "Resolution", value: "1920×1080 @ 30 fps" },
       { label: "Modulation", value: "8×8 Binary Luma" },

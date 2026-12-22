@@ -38,7 +38,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Entire 4-billion-parameter Qwen3-4B-Instruct stored inside ONE 52-minute 4K X video (3840×2160 @ 6 fps, 25× fewer frames than v1).",
-    previewGif: "/previews/v2-4k.gif",
+    previewGif: "/previews/v2-4k.jpg",
   },
   {
     id: "prod",
@@ -52,7 +52,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Entire 1.7-billion-parameter Qwen3-1.7B stored across 28 1080p H.264 X video replies — 100% bit-exact SHA-256 recovery.",
-    previewGif: "/previews/v1-1080p.gif",
+    previewGif: "/previews/v1-1080p.jpg",
   },
 ];
 
@@ -593,12 +593,8 @@ export function VideoShardsStudio() {
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={
-                  phase === "decoding"
-                    ? selectedModel.previewGif.replace(".gif", "-static.png")
-                    : selectedModel.previewGif
-                }
-                alt={`${selectedModel.name} encoded video signal preview`}
+                src={selectedModel.previewGif}
+                alt={`${selectedModel.name} real encoded video frame`}
                 style={{ imageRendering: "pixelated" }}
                 className="h-full w-full object-cover opacity-90 group-hover:opacity-100 transition"
               />
