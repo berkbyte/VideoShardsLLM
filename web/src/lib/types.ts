@@ -63,6 +63,7 @@ export interface DecoderProgressEvent {
   cachedShards: number;
   lastShardSha256?: string;
   decodeBackend?: "webgpu" | "cpu";
+  timingNote?: string;
 }
 
 export interface DecoderCompleteEvent {

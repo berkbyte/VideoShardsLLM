@@ -197,12 +197,13 @@ fn computeLlrs(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 function buildLdpcWgsl(nb: number, kb: number, mb: number, eb: number): string {
+  const qrHalf = BATCH_SIZE * eb * 64;
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> sbLlrs: array<f32>;
 @group(0) @binding(1) var<storage, read> graphData: array<u32>;
 @group(0) @binding(2) var<storage, read> cwBaseOffsets: array<u32>;
-@group(0) @binding(3) var<storage, read_write> qBuf: array<f32>;
-@group(0) @binding(4) var<storage, read_write> rBuf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> qrBuf: array<f32>; // [0..QR_HALF-1]=q, [QR_HALF..]=r
+@group(0) @binding(4) var<storage, read_write> llrBuf: array<f32>;
 @group(0) @binding(5) var<storage, read_write> postBuf: array<f32>;
 @group(0) @binding(6) var<storage, read_write> outWords: array<u32>;
 @group(0) @binding(7) var<storage, read_write> outConverged: array<u32>;
@@ -216,6 +217,7 @@ const Z: u32 = 64u;
 const Z_MASK: u32 = 63u;
 const N_BITS: u32 = ${nb * 64}u;
 const K_WORDS: u32 = ${(kb * 64) / 32}u; // 176 u32 words = 704 bytes
+const QR_HALF: u32 = ${qrHalf}u;
 const SB_MOD: u32 = ${V2_SB_RAW_BITS}u;
 const STRIDE: u32 = ${V2_INTERLEAVE_STRIDE}u;
 const STRIDE_128: u32 = ${STRIDE_128_MOD}u;
@@ -264,10 +266,12 @@ fn decodeBatch(
   let qBaseCw = localCw * EB * Z;
   let postBaseCw = localCw * N_BITS;
 
-  // 0) Load channel LLRs into postBuf and perform instant Iteration-0 syndrome check
+  // 0) Load channel LLRs ONCE into sequential llrBuf & postBuf + instant Iteration-0 syndrome check
   for (var v: u32 = 0u; v < NB; v = v + 1u) {
     let b = v * Z + z;
-    postBuf[postBaseCw + b] = deinterleaveLlr(baseOff, b);
+    let lv = deinterleaveLlr(baseOff, b);
+    llrBuf[postBaseCw + b] = lv;
+    postBuf[postBaseCw + b] = lv;
   }
   if (z == 0u) {
     atomicStore(&wgErr, 0u);
@@ -305,7 +309,7 @@ fn decodeBatch(
     for (var e: u32 = 0u; e < EB; e = e + 1u) {
       let v = graphData[OFF_EBV + e];
       let s = graphData[OFF_EBS + e];
-      qBuf[qBaseCw + e * Z + z] = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)];
+      qrBuf[qBaseCw + e * Z + z] = llrBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)];
     }
     workgroupBarrier();
 
@@ -321,7 +325,7 @@ fn decodeBatch(
 
         for (var p: u32 = start; p < end; p = p + 1u) {
           let eIdx = graphData[OFF_CEDGE + p];
-          let val = qBuf[qBaseCw + eIdx * Z + z];
+          let val = qrBuf[qBaseCw + eIdx * Z + z];
           let av = abs(val);
           if (val < 0.0) { signProd = -signProd; }
           if (av < min1) {
@@ -336,23 +340,23 @@ fn decodeBatch(
         let aMin2 = ALPHA * min2;
         for (var p: u32 = start; p < end; p = p + 1u) {
           let eIdx = graphData[OFF_CEDGE + p];
-          let val = qBuf[qBaseCw + eIdx * Z + z];
+          let val = qrBuf[qBaseCw + eIdx * Z + z];
           let sgn = select(signProd, -signProd, val < 0.0);
-          rBuf[qBaseCw + eIdx * Z + z] = sgn * select(aMin1, aMin2, p == idx1);
+          qrBuf[QR_HALF + qBaseCw + eIdx * Z + z] = sgn * select(aMin1, aMin2, p == idx1);
         }
       }
       workgroupBarrier();
 
-      // 2) Variable-node update
+      // 2) Variable-node update (reads sequential cached llrBuf!)
       for (var v: u32 = 0u; v < NB; v = v + 1u) {
         let start = graphData[OFF_VOFF + v];
         let end = graphData[OFF_VOFF + v + 1u];
         let b = v * Z + z;
-        var sum: f32 = deinterleaveLlr(baseOff, b);
+        var sum: f32 = llrBuf[postBaseCw + b];
         for (var p: u32 = start; p < end; p = p + 1u) {
           let eIdx = graphData[OFF_VEDGE + p];
           let s = graphData[OFF_EBS + eIdx];
-          sum += rBuf[qBaseCw + eIdx * Z + ((z + s) & Z_MASK)];
+          sum += qrBuf[QR_HALF + qBaseCw + eIdx * Z + ((z + s) & Z_MASK)];
         }
         postBuf[postBaseCw + b] = sum;
       }
@@ -395,7 +399,7 @@ fn decodeBatch(
         let v = graphData[OFF_EBV + e];
         let s = graphData[OFF_EBS + e];
         let idx = qBaseCw + e * Z + z;
-        qBuf[idx] = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)] - rBuf[idx];
+        qrBuf[idx] = postBuf[postBaseCw + v * Z + ((z - s) & Z_MASK)] - qrBuf[QR_HALF + idx];
       }
       workgroupBarrier();
     }
@@ -670,8 +674,8 @@ export class WebGpuV2Decoder {
     device.queue.writeBuffer(this.cwBaseOffsetsBuf, 0, cwBaseOffsets);
 
     const qrBytes = BATCH_SIZE * eb * Z * 4;
-    this.qBuf = device.createBuffer({ size: qrBytes, usage: GPU_USAGE.STORAGE });
-    this.rBuf = device.createBuffer({ size: qrBytes, usage: GPU_USAGE.STORAGE });
+    this.qBuf = device.createBuffer({ size: qrBytes * 2, usage: GPU_USAGE.STORAGE }); // packed q + r
+    this.rBuf = device.createBuffer({ size: BATCH_SIZE * nb * Z * 4, usage: GPU_USAGE.STORAGE }); // cached llrBuf
     this.postBuf = device.createBuffer({
       size: BATCH_SIZE * nb * Z * 4,
       usage: GPU_USAGE.STORAGE,

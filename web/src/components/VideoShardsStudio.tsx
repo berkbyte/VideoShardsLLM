@@ -78,6 +78,7 @@ export function VideoShardsStudio() {
   const [verifiedShards, setVerifiedShards] = useState(0);
   const [cachedShards, setCachedShards] = useState(0);
   const [lastSha256, setLastSha256] = useState<string | null>(null);
+  const [timingNote, setTimingNote] = useState<string | null>(null);
   const [instantBoot, setInstantBoot] = useState(false);
 
   const [device, setDevice] = useState<"webgpu" | "wasm" | null>(null);
@@ -239,6 +240,7 @@ export function VideoShardsStudio() {
               setActiveShardIdx(msg.shardIndex);
               if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
               if (msg.lastShardSha256) setLastSha256(msg.lastShardSha256);
+              if (msg.timingNote) setTimingNote(msg.timingNote);
 
               const statKey = isV2Parallel ? `${wi}:${msg.shardIndex}` : String(msg.shardIndex);
               shardFrames.set(statKey, msg.framesDecoded);
@@ -761,6 +763,12 @@ export function VideoShardsStudio() {
                     </div>
                   </div>
                 </div>
+
+                {timingNote && (
+                  <div className="mt-2.5 truncate rounded-lg bg-white border border-[#E5E0D5] px-3 py-1.5 font-mono text-[10px] text-[#4B5563]">
+                    {timingNote}
+                  </div>
+                )}
 
                 {lastSha256 && (
                   <div className="mt-3 truncate rounded-lg bg-white border border-[#059669]/25 px-3 py-1.5 font-mono text-[11px] text-[#059669]">

@@ -537,10 +537,13 @@ async function decodeV2ShardToOpfs(
     }
   }
 
-  const processSuperBlock = async (sbIdxForBlock: number) => {
+  let lastTimingNote = "";
+
+  const processSuperBlock = async (sbIdxForBlock: number, netMs = 0, vidMs = 0) => {
+    const tLdpc0 = performance.now();
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
-      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 35);
+      await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 20);
     } else if (qc && sbLlrs && cwLlr) {
       rsHasErr.fill(1);
       for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
@@ -549,14 +552,16 @@ async function decodeV2ShardToOpfs(
           const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
           cwLlr[b] = sbLlrs[idx];
         }
-        const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 35, 0.75);
+        const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 20, 0.75);
         ldpcFailed[cwIdx] = ok ? 0 : 1;
       }
     }
+    const tLdpc1 = performance.now();
 
     // 2) Outer Syndrome-Guided Erasure RS(255, 245) — GPU already verified 0-syndrome codewords!
     const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
     let outPos = 0;
+    let rsRepairedCount = 0;
     for (let i = 0; i < V2_N_RS_PER_SB; i++) {
       if (gpuV2 && rsHasErr[i] === 0) {
         for (let sym = 0; sym < V2_RS_K; sym++) {
@@ -565,6 +570,7 @@ async function decodeV2ShardToOpfs(
         outPos += V2_RS_K;
         continue;
       }
+      rsRepairedCount++;
       const erasePos: number[] = [];
       for (let sym = 0; sym < V2_RS_NSIZE; sym++) {
         const flatPos = sym * V2_N_RS_PER_SB + i;
@@ -581,6 +587,7 @@ async function decodeV2ShardToOpfs(
       sbOut.set(rsCw.subarray(0, V2_RS_K), outPos);
       outPos += V2_RS_K;
     }
+    const tRs1 = performance.now();
 
     // 3) Hand off decoded Super-Block to Coordinator's ordered VS2Z -> OPFS writer
     if (isCoordinator) {
@@ -592,6 +599,8 @@ async function decodeV2ShardToOpfs(
         [sbOut.buffer]
       );
     }
+    const tVs2z1 = performance.now();
+    lastTimingNote = `SB#${sbIdxForBlock}: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · ldpc ${Math.round(tLdpc1 - tLdpc0)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
   };
 
   let isPerSegmentHls = false;
@@ -673,6 +682,7 @@ async function decodeV2ShardToOpfs(
             verifiedShards: verifiedSoFar,
             cachedShards: cachedSoFar,
             decodeBackend: gpuV2 ? "webgpu" : "cpu",
+            timingNote: lastTimingNote || undefined,
           });
         }
       } catch (err) {
@@ -907,11 +917,14 @@ async function decodeV2ShardToOpfs(
 
       for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
         if (decodeError) throw decodeError;
+        const tNet0 = performance.now();
         startFetch(listIdx + PREFETCH);
         const segPromise = inflight.get(listIdx)!;
         inflight.delete(listIdx);
         const segRaw = await segPromise;
+        const netMs = performance.now() - tNet0;
 
+        const tVid0 = performance.now();
         currentSbIdx = mySbIndices[listIdx];
         sbLocalFrame = 0;
         const segChunks = demuxSingleSegment(segRaw);
@@ -922,6 +935,7 @@ async function decodeV2ShardToOpfs(
         }
         await videoDecoder!.flush();
         await frameQueue;
+        const vidMs = performance.now() - tVid0;
         if (decodeError) throw decodeError;
 
         if (sbLocalFrame !== sbFrames) {
@@ -929,7 +943,7 @@ async function decodeV2ShardToOpfs(
             `v2-4K segment ${currentSbIdx} decoded ${sbLocalFrame} frames (expected ${sbFrames})`
           );
         }
-        await processSuperBlock(currentSbIdx);
+        await processSuperBlock(currentSbIdx, netMs, vidMs);
       }
 
       if (isCoordinator && nextSbToWrite < totalSbsExpected && !decodeError) {
