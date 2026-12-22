@@ -920,35 +920,137 @@ async function decodeV2ShardToOpfs(
         return segChunks;
       };
 
-      for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
-        if (decodeError) throw decodeError;
-        const tNet0 = performance.now();
-        startFetch(listIdx + PREFETCH);
-        const segPromise = inflight.get(listIdx)!;
-        inflight.delete(listIdx);
-        const segRaw = await segPromise;
-        const netMs = performance.now() - tNet0;
+      // Zero-flush continuous NVDEC pipeline: feed next segment's first 4 chunks to push out B-frames
+      // without ever calling videoDecoder.flush() between segments (prevents MediaFoundation drain stalls!)
+      const readyFrames: VideoFrame[] = [];
+      let frameAvailResolve: (() => void) | null = null;
+      const hlsDecoder = new VideoDecoder({
+        output: (frame) => {
+          readyFrames.push(frame);
+          if (frameAvailResolve) {
+            const r = frameAvailResolve;
+            frameAvailResolve = null;
+            r();
+          }
+        },
+        error: (err) => {
+          decodeError = err instanceof Error ? err : new Error(String(err));
+          if (frameAvailResolve) {
+            const r = frameAvailResolve;
+            frameAvailResolve = null;
+            r();
+          }
+        },
+      });
+      hlsDecoder.configure(decoderConfig!);
+      // Close the unused default videoDecoder created by ensureDecoderConfigured
+      if (videoDecoder) {
+        (videoDecoder as VideoDecoder).close();
+        videoDecoder = null;
+      }
 
-        const tVid0 = performance.now();
-        currentSbIdx = mySbIndices[listIdx];
-        sbLocalFrame = 0;
-        const segChunks = demuxSingleSegment(segRaw);
-        if (decodeError) throw decodeError;
-        for (const chunk of segChunks) {
+      try {
+        let nextChunks: EncodedVideoChunk[] = [];
+        if (mySbIndices.length > 0) {
+          const firstRaw = await inflight.get(0)!;
+          inflight.delete(0);
+          nextChunks = demuxSingleSegment(firstRaw);
+        }
+
+        for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
           if (decodeError) throw decodeError;
-          videoDecoder!.decode(chunk);
-        }
-        await videoDecoder!.flush();
-        await frameQueue;
-        const vidMs = performance.now() - tVid0;
-        if (decodeError) throw decodeError;
+          const sbIdxNow = mySbIndices[listIdx];
+          const tNet0 = performance.now();
+          let netMs = 0;
 
-        if (sbLocalFrame !== sbFrames) {
-          throw new Error(
-            `v2-4K segment ${currentSbIdx} decoded ${sbLocalFrame} frames (expected ${sbFrames})`
-          );
+          const tVid0 = performance.now();
+          for (const chunk of nextChunks) {
+            if (decodeError) throw decodeError;
+            hlsDecoder.decode(chunk);
+          }
+
+          if (listIdx + 1 < mySbIndices.length) {
+            startFetch(listIdx + 1 + PREFETCH);
+            const tF0 = performance.now();
+            const nextRaw = await inflight.get(listIdx + 1)!;
+            inflight.delete(listIdx + 1);
+            netMs = performance.now() - tF0;
+            nextChunks = demuxSingleSegment(nextRaw);
+            // Push 4 chunks of next segment to flush B-frame reorder buffer with ZERO hlsDecoder.flush()!
+            const kick = Math.min(4, nextChunks.length);
+            for (let c = 0; c < kick; c++) {
+              if (decodeError) throw decodeError;
+              hlsDecoder.decode(nextChunks[c]);
+            }
+            nextChunks = nextChunks.slice(kick);
+          } else {
+            netMs = performance.now() - tNet0;
+            hlsDecoder.flush();
+          }
+
+          // Ingest & close each VideoFrame immediately as it arrives (never fills NVDEC surface pool!)
+          for (let lf = 0; lf < sbFrames; lf++) {
+            while (readyFrames.length === 0 && !decodeError) {
+              await new Promise<void>((res) => {
+                frameAvailResolve = res;
+              });
+            }
+            if (decodeError) throw decodeError;
+            const frame = readyFrames.shift()!;
+            try {
+              const payloadFidx = sbIdxNow * sbFrames + lf;
+              if (gpuV2) {
+                await gpuV2.ingestFrame(frame, payloadFidx, lf);
+              } else if (sbLlrs) {
+                const neededSize = frame.allocationSize();
+                if (reusableFrameBuf.byteLength < neededSize) {
+                  reusableFrameBuf = new Uint8Array(neededSize);
+                }
+                const layout = await frame.copyTo(reusableFrameBuf);
+                const yStride = layout[0]?.stride ?? frame.codedWidth;
+                const yOffset = layout[0]?.offset ?? 0;
+                extractV2FrameLlrsFromYPlane(
+                  reusableFrameBuf.subarray(yOffset),
+                  yStride,
+                  payloadFidx,
+                  sbLlrs,
+                  lf * V2_BITS_PER_FRAME
+                );
+              }
+            } finally {
+              frame.close();
+            }
+            framesSeen++;
+          }
+          const vidMs = performance.now() - tVid0 - netMs;
+
+          await processSuperBlock(sbIdxNow, netMs, Math.max(0, vidMs));
+
+          const now = performance.now();
+          if (now - lastProgressMs > 200 || listIdx + 1 === mySbIndices.length) {
+            lastProgressMs = now;
+            const elapsedSec = Math.max(0.001, (now - decodeStartMs) / 1000);
+            post({
+              type: "progress",
+              shardIndex,
+              totalShards,
+              shardId: shard.id,
+              status: "decoding",
+              framesDecoded: framesSeen,
+              totalFrames: shard.frames,
+              fps: Math.round((framesSeen / elapsedSec) * 10) / 10,
+              rsCorrectedBytes: totalRsCorrected,
+              verifiedShards: verifiedSoFar,
+              cachedShards: cachedSoFar,
+              decodeBackend: gpuV2 ? "webgpu" : "cpu",
+              timingNote: lastTimingNote || undefined,
+            });
+          }
         }
-        await processSuperBlock(currentSbIdx, netMs, vidMs);
+      } finally {
+        for (const f of readyFrames) f.close();
+        readyFrames.length = 0;
+        if (hlsDecoder.state !== "closed") hlsDecoder.close();
       }
 
       if (isCoordinator && nextSbToWrite < totalSbsExpected && !decodeError) {
