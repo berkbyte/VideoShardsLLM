@@ -751,10 +751,11 @@ async function decodeV2ShardToOpfs(
       await drainPendingChunks();
     }
 
-    if (videoDecoder) {
-      await videoDecoder.flush();
+    const activeDecoder = videoDecoder as VideoDecoder | null;
+    if (activeDecoder) {
+      await activeDecoder.flush();
       await frameQueue;
-      videoDecoder.close();
+      activeDecoder.close();
     }
     if (decodeError) throw decodeError;
   } finally {
