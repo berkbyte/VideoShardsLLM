@@ -52,15 +52,16 @@ const STRIDE_128_MOD = Number(
 
 function buildSampleAndLlrWgsl(): string {
   return /* wgsl */ `
-@group(0) @binding(0) var extTex: texture_external;
+// Raw 3840x2160 u8 Y-plane packed 4 pixels per u32 (960 u32s per row = 1 u32 per 4x4 block row!)
+// Zero importExternalTexture -> ZERO D3D11<->D3D12 KeyedMutex contention with foreground Chrome/DWM!
+@group(0) @binding(0) var<storage, read> yPlane: array<u32>;
 @group(0) @binding(1) var<storage, read_write> blockLuma: array<f32>;
 
-const COLS: u32 = ${V2_COLS}u;
-const ROWS: u32 = ${V2_ROWS}u;
-const B: i32 = ${V2_BLOCK};
+const COLS: u32 = ${V2_COLS}u; // 960 (exact u32 stride per row!)
+const ROWS: u32 = ${V2_ROWS}u; // 540
 
-fn lumaOf(p: vec4<f32>) -> f32 {
-  return dot(p.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+fn sumRow4(w: u32) -> f32 {
+  return f32(w & 0xffu) + f32((w >> 8u) & 0xffu) + f32((w >> 16u) & 0xffu) + f32((w >> 24u) & 0xffu);
 }
 
 @compute @workgroup_size(16, 16)
@@ -70,14 +71,13 @@ fn sampleBlocks(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (c >= COLS || r >= ROWS) {
     return;
   }
-  let x0 = i32(c) * B;
-  let y0 = i32(r) * B;
-  // 2x2 inner core: 4x fewer textureLoad(extTex) calls + less H.264 4x4 block-edge ringing!
-  let s0 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 1)));
-  let s1 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 2, y0 + 1)));
-  let s2 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 1, y0 + 2)));
-  let s3 = lumaOf(textureLoad(extTex, vec2<i32>(x0 + 2, y0 + 2)));
-  blockLuma[r * COLS + c] = (s0 + s1 + s2 + s3) * 0.25;
+  let y0 = r * 4u;
+  // Exact 4x4 raw Y luma average in just 4 aligned u32 loads (returns [0..255] directly!)
+  let s = sumRow4(yPlane[y0 * COLS + c])
+        + sumRow4(yPlane[(y0 + 1u) * COLS + c])
+        + sumRow4(yPlane[(y0 + 2u) * COLS + c])
+        + sumRow4(yPlane[(y0 + 3u) * COLS + c]);
+  blockLuma[r * COLS + c] = s * (0.0625 / 255.0);
 }
 `;
 }
@@ -518,11 +518,15 @@ export class WebGpuV2Decoder {
   private ldpcPipeline: any;
   private rsSyndromePipeline: any;
 
+  private yPlaneBuf: any;
   private blockLumaBuf: any;
   private frameParamsBuf: any;
   private maskBuf: any;
   private frameMetaBuf: any;
   private sbLlrsBuf: any;
+  private reusableCopyBuf: Uint8Array = new Uint8Array(0);
+  private reusableMaskBuf: Uint8Array = new Uint8Array(Math.ceil(V2_MASK_BYTES_PER_FRAME / 4) * 4);
+  private sampleBindGroup: any;
 
   private graphBuf: any;
   private cwBaseOffsetsBuf: any;
@@ -677,6 +681,10 @@ export class WebGpuV2Decoder {
 
     // Buffers
     const maskPaddedBytes = Math.ceil(V2_MASK_BYTES_PER_FRAME / 4) * 4;
+    this.yPlaneBuf = device.createBuffer({
+      size: 3840 * 2160,
+      usage: GPU_USAGE.STORAGE | GPU_USAGE.COPY_DST,
+    });
     this.blockLumaBuf = device.createBuffer({
       size: V2_COLS * V2_ROWS * 4,
       usage: GPU_USAGE.STORAGE,
@@ -739,6 +747,14 @@ export class WebGpuV2Decoder {
     this.batchMetaBuf = device.createBuffer({
       size: 16,
       usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
+    });
+
+    this.sampleBindGroup = device.createBindGroup({
+      layout: this.samplePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.yPlaneBuf } },
+        { binding: 1, resource: { buffer: this.blockLumaBuf } },
+      ],
     });
 
     this.borderBindGroup = device.createBindGroup({
@@ -821,27 +837,42 @@ export class WebGpuV2Decoder {
     payloadFidx: number,
     sbLocalFrame: number
   ): Promise<void> {
+    const needed = frame.allocationSize();
+    if (this.reusableCopyBuf.byteLength < needed) {
+      this.reusableCopyBuf = new Uint8Array(needed);
+    }
+    const layout = await frame.copyTo(this.reusableCopyBuf);
+    const yOff = layout[0]?.offset ?? 0;
+    const yStride = layout[0]?.stride ?? 3840;
+
+    if (yStride === 3840) {
+      this.device.queue.writeBuffer(
+        this.yPlaneBuf,
+        0,
+        this.reusableCopyBuf.subarray(yOff, yOff + 3840 * 2160)
+      );
+    } else {
+      const compact = new Uint8Array(3840 * 2160);
+      for (let r = 0; r < 2160; r++) {
+        compact.set(
+          this.reusableCopyBuf.subarray(yOff + r * yStride, yOff + r * yStride + 3840),
+          r * 3840
+        );
+      }
+      this.device.queue.writeBuffer(this.yPlaneBuf, 0, compact);
+    }
+
     const maskRaw = prngMask(V2_MASK_BYTES_PER_FRAME, payloadFidx + 1);
-    const padded = new Uint8Array(Math.ceil(maskRaw.byteLength / 4) * 4);
-    padded.set(maskRaw);
-    this.device.queue.writeBuffer(this.maskBuf, 0, padded);
+    this.reusableMaskBuf.set(maskRaw);
+    this.device.queue.writeBuffer(this.maskBuf, 0, this.reusableMaskBuf);
 
     const meta = new Uint32Array([sbLocalFrame * V2_BITS_PER_FRAME, 0, 0, 0]);
     this.device.queue.writeBuffer(this.frameMetaBuf, 0, meta);
 
-    const extTex = this.device.importExternalTexture({ source: frame });
-    const sampleBg = this.device.createBindGroup({
-      layout: this.samplePipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: extTex },
-        { binding: 1, resource: { buffer: this.blockLumaBuf } },
-      ],
-    });
-
     const enc = this.device.createCommandEncoder();
     const p1 = enc.beginComputePass();
     p1.setPipeline(this.samplePipeline);
-    p1.setBindGroup(0, sampleBg);
+    p1.setBindGroup(0, this.sampleBindGroup);
     p1.dispatchWorkgroups(Math.ceil(V2_COLS / 16), Math.ceil(V2_ROWS / 16));
     p1.end();
 
@@ -858,9 +889,6 @@ export class WebGpuV2Decoder {
     p3.end();
 
     this.device.queue.submit([enc.finish()]);
-    if (sbLocalFrame % 6 === 5) {
-      await this.device.queue.onSubmittedWorkDone();
-    }
   }
 
   async decodeSuperBlockLdpc(
@@ -935,6 +963,7 @@ export class WebGpuV2Decoder {
   }
 
   destroy(): void {
+    this.yPlaneBuf?.destroy();
     this.blockLumaBuf?.destroy();
     this.frameParamsBuf?.destroy();
     this.maskBuf?.destroy();
