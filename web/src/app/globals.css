@@ -157,3 +157,11 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(37, 99, 235, 0.45);
 }
+
+/* Pause CSS animations/transitions during decoding when enabled */
+[data-decoding-noanim="true"],
+[data-decoding-noanim="true"] * {
+  animation-play-state: paused !important;
+  animation: none !important;
+  transition: none !important;
+}

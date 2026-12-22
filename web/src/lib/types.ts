@@ -49,6 +49,60 @@ export interface XManifest {
   shards: ManifestShardEntry[];
 }
 
+export interface PerfWindowEvent {
+  ts: number; // performance.timeOrigin + performance.now()
+  event: string;
+  visibilityState: string;
+  hasFocus: boolean;
+}
+
+export interface PerfExperiments {
+  videoMode: "auto" | "hw" | "sw";
+  uiMode: "normal" | "noanim" | "minimal";
+  optimizeForLatency: boolean;
+  localTest?: boolean;
+}
+
+export interface PerfSbRecord {
+  runId: string;
+  sbIdx: number;
+  startAt: number;
+  doneAt: number;
+  sbFrames: number;
+  completedFrames: number;
+  bytesWritten: number;
+  writerQueueDepth: number;
+  adapter: string;
+  requestedVideoMode: "hw" | "sw";
+  experiments: PerfExperiments;
+  error: string | null;
+  fetchTotalMs: number;
+  netWaitMs: number;
+  fetchRetries: number;
+  fetchTimeouts: number;
+  fetchBytes: number;
+  demuxMs: number;
+  frameWaitMs: number;
+  maxDecodeQueue: number;
+  maxReadyFrames: number;
+  ingestCpuMs: number;
+  gpuWaitMs: number;
+  ldpcReadbackMs: number;
+  rsCpuMs: number;
+  rsRepairedCount: number;
+  inflateMs: number;
+  unshuffleMs: number;
+  copyMs: number;
+  opfsWriteMs: number;
+  visAtStart: string;
+  focusAtStart: boolean;
+  visAtDone: string;
+  focusAtDone: boolean;
+  crossedStateChange: boolean;
+  cardFpsReported: number;
+  modeSwitchReason?: string;
+}
+
 export interface DecoderProgressEvent {
   type: "progress";
   shardIndex: number;
@@ -65,6 +119,9 @@ export interface DecoderProgressEvent {
   decodeBackend?: "webgpu" | "cpu";
   decodeGpuLabel?: string;
   timingNote?: string;
+  bytesWritten?: number;
+  completedFrames?: number;
+  perfRecord?: PerfSbRecord;
 }
 
 export interface DecoderCompleteEvent {

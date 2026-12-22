@@ -71,7 +71,17 @@ export async function writeVerifiedShard(
     const access = await anyHandle.createSyncAccessHandle();
     try {
       access.truncate(0);
-      access.write(data as BufferSource, { at: 0 });
+      let written = 0;
+      while (written < data.byteLength) {
+        const view = data.subarray(written);
+        const n = access.write(view as BufferSource, { at: written });
+        if (!Number.isFinite(n) || n <= 0) {
+          throw new Error(
+            `OPFS sync write made no progress at offset ${written}/${data.byteLength}`
+          );
+        }
+        written += n;
+      }
       access.flush();
     } finally {
       access.close();
@@ -87,7 +97,8 @@ export async function openStreamingShardWriter(
   manifestKey: string,
   shardId: number
 ): Promise<{
-  writeChunk(chunk: Uint8Array): Promise<void>;
+  writeChunk(chunk: Uint8Array): Promise<number>;
+  getBytesWritten(): number;
   close(): Promise<void>;
 }> {
   const shardsDir = await getShardsDir(manifestKey, true);
@@ -108,8 +119,22 @@ export async function openStreamingShardWriter(
     access.truncate(0);
     return {
       async writeChunk(chunk: Uint8Array) {
-        access.write(chunk as BufferSource, { at: pos });
-        pos += chunk.byteLength;
+        let written = 0;
+        while (written < chunk.byteLength) {
+          const view = chunk.subarray(written);
+          const n = access.write(view as BufferSource, { at: pos + written });
+          if (!Number.isFinite(n) || n <= 0) {
+            throw new Error(
+              `OPFS streaming write made no progress at offset ${pos + written} (chunk ${written}/${chunk.byteLength})`
+            );
+          }
+          written += n;
+        }
+        pos += written;
+        return written;
+      },
+      getBytesWritten() {
+        return pos;
       },
       async close() {
         access.flush();
@@ -122,6 +147,10 @@ export async function openStreamingShardWriter(
     async writeChunk(chunk: Uint8Array) {
       await writable.write(chunk as BufferSource);
       pos += chunk.byteLength;
+      return chunk.byteLength;
+    },
+    getBytesWritten() {
+      return pos;
     },
     async close() {
       await writable.close();

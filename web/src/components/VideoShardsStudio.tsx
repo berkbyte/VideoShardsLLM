@@ -6,8 +6,18 @@ import { clearAllOpfsCache, getManifestKey } from "@/lib/opfs";
 import type {
   ChatMessage,
   DecoderWorkerOutMessage,
+  PerfExperiments,
+  PerfSbRecord,
+  PerfWindowEvent,
   XManifest,
 } from "@/lib/types";
+
+const MAX_PERF_RECORDS = 2000;
+const MAX_WINDOW_EVENTS = 500;
+
+function nowEpochMs(): number {
+  return performance.timeOrigin + performance.now();
+}
 
 type AppPhase = "idle" | "fetching_manifest" | "decoding" | "loading_model" | "ready" | "error";
 
@@ -98,14 +108,103 @@ export function VideoShardsStudio() {
   const inferenceWorkerRef = useRef<Worker | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
+  // Low-overhead ?perf=1 diagnostic mode (OFF by default — zero overhead when disabled)
+  const [perfEnabled, setPerfEnabled] = useState(false);
+  const [perfExperiments, setPerfExperiments] = useState<PerfExperiments>({
+    videoMode: "auto",
+    uiMode: "normal",
+    optimizeForLatency: true,
+    localTest: false,
+  });
+  const [customV2ManifestUrl, setCustomV2ManifestUrl] = useState<string | null>(null);
+  const perfRunIdRef = useRef<string>("");
+  const perfSbRecordsRef = useRef<PerfSbRecord[]>([]);
+  const perfWindowEventsRef = useRef<PerfWindowEvent[]>([]);
+  const lastUiPaintMsRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const isPerf = params.get("perf") === "1";
+    const vParam = params.get("video");
+    const uParam = params.get("ui");
+    const lParam = params.get("lowlat");
+    const mParam = params.get("manifest");
+    const isLocalTest = params.get("localtest") === "1";
+
+    const exps: PerfExperiments = {
+      videoMode: vParam === "hw" || vParam === "sw" ? vParam : "auto",
+      uiMode: uParam === "normal" || uParam === "minimal" ? uParam : "noanim",
+      optimizeForLatency: lParam === "0" ? false : true,
+      localTest: isLocalTest,
+    };
+    setPerfEnabled(isPerf);
+    setPerfExperiments(exps);
+    if (mParam && mParam.startsWith("/") && !mParam.startsWith("//")) {
+      setCustomV2ManifestUrl(mParam);
+    }
+
+    if (!isPerf) return;
+
+    const recordWinEvent = (evName: string) => {
+      const rec: PerfWindowEvent = {
+        ts: nowEpochMs(),
+        event: evName,
+        visibilityState: document.visibilityState,
+        hasFocus: document.hasFocus(),
+      };
+      const arr = perfWindowEventsRef.current;
+      arr.push(rec);
+      if (arr.length > MAX_WINDOW_EVENTS) arr.shift();
+      for (const w of decoderWorkersRef.current) {
+        w.postMessage({
+          type: "window_state",
+          ts: rec.ts,
+          event: rec.event,
+          visibilityState: rec.visibilityState,
+          hasFocus: rec.hasFocus,
+        });
+      }
+    };
+
+    recordWinEvent("init");
+    const onVis = () => recordWinEvent("visibilitychange");
+    const onFocus = () => recordWinEvent("focus");
+    const onBlur = () => recordWinEvent("blur");
+    const onHide = () => recordWinEvent("pagehide");
+    const onShow = () => recordWinEvent("pageshow");
+
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("pageshow", onShow);
+
+    (window as unknown as Record<string, unknown>).__VIDEOSHARDS_PERF__ = () => ({
+      runId: perfRunIdRef.current,
+      experiments: exps,
+      windowEvents: perfWindowEventsRef.current,
+      sbRecords: perfSbRecordsRef.current,
+    });
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("pageshow", onShow);
+    };
+  }, []);
+
   // Preload both manifests so UI immediately shows live availability + video preview!
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const results: Record<string, XManifest | null> = {};
       for (const item of MODEL_CATALOG) {
+        const url = item.id === "v2" && customV2ManifestUrl ? customV2ManifestUrl : item.manifestUrl;
         try {
-          const r = await fetch(item.manifestUrl);
+          const r = await fetch(url);
           if (r.ok) {
             results[item.id] = (await r.json()) as XManifest;
           } else {
@@ -129,7 +228,7 @@ export function VideoShardsStudio() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [customV2ManifestUrl]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -197,7 +296,14 @@ export function VideoShardsStudio() {
     setFramesDecoded(0);
     setTotalFrames(m.shards[0]?.frames || 0);
 
-    const manifestKey = getManifestKey(m);
+    const baseManifestKey = getManifestKey(m);
+    const manifestKey = perfExperiments.localTest ? `perf_test_${baseManifestKey}` : baseManifestKey;
+    const runId = `run_${Date.now().toString(36)}`;
+    perfRunIdRef.current = runId;
+    if (perfEnabled) {
+      perfSbRecordsRef.current = [];
+    }
+    lastUiPaintMsRef.current = 0;
     const totalCount = m.shards.length;
     const isV2Parallel = false; // Single GPUDevice avoids D3D12 multi-device thrashing; 8-segment prefetch saturates network
     const workerCount = m.v === 2 ? 1 : Math.min(4, Math.max(1, totalCount));
@@ -237,6 +343,21 @@ export function VideoShardsStudio() {
             if (failed) return;
             const msg = ev.data;
             if (msg.type === "progress") {
+              if (perfEnabled && msg.perfRecord) {
+                const arr = perfSbRecordsRef.current;
+                arr.push(msg.perfRecord);
+                if (arr.length > MAX_PERF_RECORDS) arr.shift();
+              }
+
+              // Throttle React state updates in perf mode so per-SB perfRecord never causes extra repaints
+              const nowMs = performance.now();
+              const isTerminalStatus = msg.status === "cached" || msg.status === "done" || msg.status === "fetching";
+              const uiInterval = perfExperiments.uiMode === "minimal" ? 2000 : 750;
+              if (perfEnabled && !isTerminalStatus && nowMs - lastUiPaintMsRef.current < uiInterval) {
+                return;
+              }
+              lastUiPaintMsRef.current = nowMs;
+
               setActiveShardIdx(msg.shardIndex);
               if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
               if (msg.decodeGpuLabel) setDecodeGpuLabel(msg.decodeGpuLabel);
@@ -337,8 +458,20 @@ export function VideoShardsStudio() {
               manifest: m,
               manifestKey,
               shardIndices: buckets[wi],
-              saveManifest: wi === 0,
+              saveManifest: wi === 0 && !perfExperiments.localTest,
+              perfEnabled,
+              runId,
+              experiments: perfExperiments,
             });
+            if (perfEnabled) {
+              worker.postMessage({
+                type: "window_state",
+                ts: nowEpochMs(),
+                event: "launch",
+                visibilityState: document.visibilityState,
+                hasFocus: document.hasFocus(),
+              });
+            }
           }
         }
       });
@@ -400,7 +533,7 @@ export function VideoShardsStudio() {
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setPhase("error");
     }
-  }, [catalogManifests, phase, selectedId, stopWorkers]);
+  }, [catalogManifests, perfEnabled, perfExperiments, phase, selectedId, stopWorkers]);
 
   const sendMessage = useCallback(
     (text?: string) => {
@@ -441,8 +574,15 @@ export function VideoShardsStudio() {
       ? Math.min(100, Math.round((verifiedShards / totalShards) * 100))
       : 0;
 
+  // Pause CSS animations (e.g. 60 Hz animate-pulse dots) during active decoding unless explicitly forced on via ?perf=1&ui=normal
+  const disableAnimNow =
+    phase === "decoding" && (!perfEnabled || perfExperiments.uiMode !== "normal");
+
   return (
-    <div className="min-h-screen bg-[#FAF8F4] text-[#14171F] flex flex-col">
+    <div
+      className="min-h-screen bg-[#FAF8F4] text-[#14171F] flex flex-col"
+      data-decoding-noanim={disableAnimNow ? "true" : undefined}
+    >
       {/* Compact Top Navigation Bar (solid bg avoids GPU backdrop-blur repaints during decode) */}
       <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]">
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">

@@ -26,17 +26,29 @@ import {
   V2QcLdpcDecoder,
   extractV2FrameLlrsFromYPlane,
   rsDecodeWithErasures,
-  vs2zDecompressBlock,
+  vs2zDecompressBlockTimed,
 } from "../lib/v2-protocol";
 import { WebGpuFrameExtractor } from "../lib/webgpu-decoder";
 import { WebGpuV2Decoder } from "../lib/webgpu-v2-decoder";
 import type {
   DecoderWorkerOutMessage,
   ManifestShardEntry,
+  PerfExperiments,
+  PerfSbRecord,
   XManifest,
 } from "../lib/types";
 
 declare const self: DedicatedWorkerGlobalScope;
+
+function nowEpochMs(): number {
+  return performance.timeOrigin + performance.now();
+}
+
+const workerWindowState = {
+  visibilityState: "visible",
+  hasFocus: true,
+  lastChangeTs: 0,
+};
 
 function post(msg: DecoderWorkerOutMessage): void {
   self.postMessage(msg);
@@ -378,7 +390,14 @@ async function decodeV2ShardToOpfs(
   v2WorkerIndex = 0,
   v2WorkerCount = 1,
   v2SinkPort?: MessagePort,
-  v2SourcePorts?: MessagePort[]
+  v2SourcePorts?: MessagePort[],
+  perfEnabled = false,
+  runId = "",
+  experiments: PerfExperiments = {
+    videoMode: "auto",
+    uiMode: "normal",
+    optimizeForLatency: true,
+  }
 ): Promise<{ rsCorrectedBytes: number }> {
   const isCoordinator = v2WorkerIndex === 0;
   post({
@@ -413,9 +432,66 @@ async function decodeV2ShardToOpfs(
   const rsHasErr = new Uint8Array(V2_N_RS_PER_SB);
   const rsCw = new Uint8Array(V2_RS_NSIZE);
 
-  const writer = isCoordinator ? await openStreamingShardWriter(manifestKey, shard.id) : null;
   const vs2zExpected = manifest.vs2z_bytes ?? shard.size;
   const totalSbsExpected = shard.superblocks ?? Math.ceil(vs2zExpected / V2_SB_CAP_BYTES);
+
+  // Offload VS2Z inflate + unshuffle + OPFS sync writes to a dedicated writer worker
+  // with a bounded 4-SB queue so CPU inflate (~55ms/SB) and Windows NTFS flushes never stall VideoDecoder/WebGPU!
+  let writerWorker: Worker | null = null;
+  let writer: Awaited<ReturnType<typeof openStreamingShardWriter>> | null = null;
+  let writerInflight = 0;
+  const MAX_WRITER_INFLIGHT = 4;
+  let writerSlotResolve: (() => void) | null = null;
+  let writerFinishedResolve: (() => void) | null = null;
+  let writerFinishedReject: ((err: Error) => void) | null = null;
+  let latestBytesWritten = 0;
+
+  interface PendingWriterMeta {
+    sbIdx: number;
+    netMs: number;
+    vidMs: number;
+    ldpcMs: number;
+    rsCpuMs: number;
+    rsRepairedCount: number;
+    vidModeLabel: "HW" | "SW";
+    writerQueueDepth: number;
+    inStats?: SbInputStats;
+  }
+  const pendingWriterMeta = new Map<number, PendingWriterMeta>();
+
+  if (isCoordinator && typeof Worker !== "undefined") {
+    try {
+      const ww = new Worker(
+        new URL("./opfs-writer.worker.ts", import.meta.url),
+        { type: "module" }
+      );
+      await new Promise<void>((resolve, reject) => {
+        const onInitMsg = (ev: MessageEvent) => {
+          if (ev.data?.type === "ready") {
+            ww.removeEventListener("message", onInitMsg);
+            resolve();
+          } else if (ev.data?.type === "error") {
+            ww.removeEventListener("message", onInitMsg);
+            reject(new Error(ev.data.message || "OPFS writer worker init failed"));
+          }
+        };
+        ww.addEventListener("message", onInitMsg);
+        ww.onerror = (e) => reject(new Error(e.message || "OPFS writer worker failed"));
+        ww.postMessage({
+          type: "init",
+          manifestKey,
+          shardId: shard.id,
+          vs2zExpected,
+        });
+      });
+      writerWorker = ww;
+    } catch {
+      writerWorker = null;
+    }
+  }
+  if (isCoordinator && !writerWorker) {
+    writer = await openStreamingShardWriter(manifestKey, shard.id);
+  }
   let vs2zReceived = 0;
   let vs2zBuf = new Uint8Array(0);
   let vs2zHeaderParsed = false;
@@ -442,16 +518,34 @@ async function decodeV2ShardToOpfs(
     }
   };
 
+  const lastVs2zTiming = {
+    inflateMs: 0,
+    unshuffleMs: 0,
+    copyMs: 0,
+    opfsWriteMs: 0,
+  };
+
   const feedVs2zBytes = async (chunk: Uint8Array) => {
     if (!writer) return;
+    const tCopy0 = performance.now();
     const merged = new Uint8Array(vs2zBuf.byteLength + chunk.byteLength);
     merged.set(vs2zBuf, 0);
     merged.set(chunk, vs2zBuf.byteLength);
     vs2zBuf = merged;
+    let copyMs = performance.now() - tCopy0;
+    let inflateMs = 0;
+    let unshuffleMs = 0;
+    let opfsWriteMs = 0;
 
     let pos = 0;
     if (!vs2zHeaderParsed) {
-      if (vs2zBuf.byteLength < 20) return;
+      if (vs2zBuf.byteLength < 20) {
+        lastVs2zTiming.inflateMs = 0;
+        lastVs2zTiming.unshuffleMs = 0;
+        lastVs2zTiming.copyMs = copyMs;
+        lastVs2zTiming.opfsWriteMs = 0;
+        return;
+      }
       const dv = new DataView(vs2zBuf.buffer, vs2zBuf.byteOffset, 20);
       if (
         vs2zBuf[0] !== 0x56 ||
@@ -466,20 +560,23 @@ async function decodeV2ShardToOpfs(
       pos = 20;
     }
 
-    const blockTasks: Promise<Uint8Array>[] = [];
+    const rawBlocks: Uint8Array[] = [];
     while (vs2zBlocksLeft > 0 && vs2zBuf.byteLength - pos >= 9) {
       const dv = new DataView(vs2zBuf.buffer, vs2zBuf.byteOffset + pos, 9);
       const xformId = dv.getUint8(0);
       const rawLen = dv.getUint32(1, true);
       const compLen = dv.getUint32(5, true);
       if (vs2zBuf.byteLength - pos < 9 + compLen) break;
-      const compSlice = vs2zBuf.slice(pos + 9, pos + 9 + compLen);
-      blockTasks.push(vs2zDecompressBlock(xformId, rawLen, compSlice));
+      const compSlice = vs2zBuf.subarray(pos + 9, pos + 9 + compLen);
+      const res = vs2zDecompressBlockTimed(xformId, rawLen, compSlice);
+      inflateMs += res.inflateMs;
+      unshuffleMs += res.unshuffleMs;
+      rawBlocks.push(res.data);
       pos += 9 + compLen;
       vs2zBlocksLeft--;
     }
-    if (blockTasks.length > 0) {
-      const rawBlocks = await Promise.all(blockTasks);
+    if (rawBlocks.length > 0) {
+      const tMerge0 = performance.now();
       let totalRaw = 0;
       for (const b of rawBlocks) totalRaw += b.byteLength;
       const mergedRaw = new Uint8Array(totalRaw);
@@ -488,12 +585,23 @@ async function decodeV2ShardToOpfs(
         mergedRaw.set(b, off);
         off += b.byteLength;
       }
+      copyMs += performance.now() - tMerge0;
+
+      const tW0 = performance.now();
       await writer.writeChunk(mergedRaw);
+      opfsWriteMs += performance.now() - tW0;
     }
 
     if (pos > 0) {
+      const tTail0 = performance.now();
       vs2zBuf = vs2zBuf.slice(pos);
+      copyMs += performance.now() - tTail0;
     }
+
+    lastVs2zTiming.inflateMs = inflateMs;
+    lastVs2zTiming.unshuffleMs = unshuffleMs;
+    lastVs2zTiming.copyMs = copyMs;
+    lastVs2zTiming.opfsWriteMs = opfsWriteMs;
   };
 
   // Ordered Super-Block collector on Coordinator (Worker 0)
@@ -544,20 +652,197 @@ async function decodeV2ShardToOpfs(
   }
 
   let lastTimingNote = "";
+  let lastLdpcMs = 0;
+  let completedFrames = 0;
+  let lastCompletedDoneAt = 0;
+  const completedSbIntervals: number[] = [];
+
+  interface SbInputStats {
+    startAt: number;
+    visAtStart: string;
+    focusAtStart: boolean;
+    requestedVideoMode: "hw" | "sw";
+    fetchTotalMs: number;
+    netWaitMs: number;
+    fetchRetries: number;
+    fetchTimeouts: number;
+    fetchBytes: number;
+    demuxMs: number;
+    frameWaitMs: number;
+    maxDecodeQueue: number;
+    maxReadyFrames: number;
+    ingestCpuMs: number;
+    gpuWaitMs: number;
+    vidWallMs: number;
+    modeSwitchReason?: string;
+  }
+
+  const finalizeCompletedSb = (
+    sbIdxForBlock: number,
+    doneAt: number,
+    bytesWritten: number,
+    meta: PendingWriterMeta,
+    vs2zTimings: { inflateMs: number; unshuffleMs: number; copyMs: number; opfsWriteMs: number },
+    forceUi = false
+  ): { doneAt: number; cardFps: number; perfRecord?: PerfSbRecord } => {
+    completedFrames += sbFrames;
+    latestBytesWritten = bytesWritten;
+
+    if (lastCompletedDoneAt > 0) {
+      completedSbIntervals.push(Math.max(1, doneAt - lastCompletedDoneAt));
+      if (completedSbIntervals.length > 8) completedSbIntervals.shift();
+    }
+    lastCompletedDoneAt = doneAt;
+    const windowMs = completedSbIntervals.reduce((a, b) => a + b, 0);
+    const cardFps =
+      completedSbIntervals.length > 0
+        ? Math.round(((completedSbIntervals.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10
+        : 0;
+
+    const vs2zTotalMs =
+      vs2zTimings.inflateMs + vs2zTimings.unshuffleMs + vs2zTimings.copyMs + vs2zTimings.opfsWriteMs;
+    lastTimingNote = `SB#${sbIdxForBlock} [${meta.vidModeLabel}]: net ${Math.round(meta.netMs)}ms · vid ${Math.round(meta.vidMs)}ms · ldpc ${Math.round(meta.ldpcMs)}ms · rs ${Math.round(meta.rsCpuMs)}ms (${meta.rsRepairedCount}) · vs2z ${Math.round(vs2zTotalMs)}ms`;
+
+    const perfRecord: PerfSbRecord | undefined =
+      perfEnabled && meta.inStats
+        ? {
+            runId,
+            sbIdx: sbIdxForBlock,
+            startAt: meta.inStats.startAt,
+            doneAt,
+            sbFrames,
+            completedFrames,
+            bytesWritten,
+            writerQueueDepth: meta.writerQueueDepth,
+            adapter: gpuV2?.adapterLabel || "CPU",
+            requestedVideoMode: meta.inStats.requestedVideoMode,
+            experiments,
+            error: null,
+            fetchTotalMs: Math.round(meta.inStats.fetchTotalMs * 10) / 10,
+            netWaitMs: Math.round(meta.inStats.netWaitMs * 10) / 10,
+            fetchRetries: meta.inStats.fetchRetries,
+            fetchTimeouts: meta.inStats.fetchTimeouts,
+            fetchBytes: meta.inStats.fetchBytes,
+            demuxMs: Math.round(meta.inStats.demuxMs * 10) / 10,
+            frameWaitMs: Math.round(meta.inStats.frameWaitMs * 10) / 10,
+            maxDecodeQueue: meta.inStats.maxDecodeQueue,
+            maxReadyFrames: meta.inStats.maxReadyFrames,
+            ingestCpuMs: Math.round(meta.inStats.ingestCpuMs * 10) / 10,
+            gpuWaitMs: Math.round(meta.inStats.gpuWaitMs * 10) / 10,
+            ldpcReadbackMs: Math.round(meta.ldpcMs * 10) / 10,
+            rsCpuMs: Math.round(meta.rsCpuMs * 10) / 10,
+            rsRepairedCount: meta.rsRepairedCount,
+            inflateMs: Math.round(vs2zTimings.inflateMs * 10) / 10,
+            unshuffleMs: Math.round(vs2zTimings.unshuffleMs * 10) / 10,
+            copyMs: Math.round(vs2zTimings.copyMs * 10) / 10,
+            opfsWriteMs: Math.round(vs2zTimings.opfsWriteMs * 10) / 10,
+            visAtStart: meta.inStats.visAtStart,
+            focusAtStart: meta.inStats.focusAtStart,
+            visAtDone: workerWindowState.visibilityState,
+            focusAtDone: workerWindowState.hasFocus,
+            crossedStateChange:
+              workerWindowState.lastChangeTs >= meta.inStats.startAt &&
+              workerWindowState.lastChangeTs <= doneAt,
+            cardFpsReported: cardFps,
+            ...(meta.inStats.modeSwitchReason ? { modeSwitchReason: meta.inStats.modeSwitchReason } : {}),
+          }
+        : undefined;
+
+    const now = performance.now();
+    const shouldEmitUi = forceUi || now - lastProgressMs > 750;
+    if (shouldEmitUi || perfRecord) {
+      if (shouldEmitUi) lastProgressMs = now;
+      post({
+        type: "progress",
+        shardIndex,
+        totalShards,
+        shardId: shard.id,
+        status: "decoding",
+        framesDecoded: completedFrames,
+        completedFrames,
+        bytesWritten,
+        totalFrames: shard.frames,
+        fps: cardFps,
+        rsCorrectedBytes: totalRsCorrected,
+        verifiedShards: verifiedSoFar,
+        cachedShards: cachedSoFar,
+        decodeBackend: gpuV2 ? "webgpu" : "cpu",
+        decodeGpuLabel: gpuV2?.adapterLabel || undefined,
+        timingNote: lastTimingNote || undefined,
+        ...(perfRecord ? { perfRecord } : {}),
+      });
+    }
+
+    return { doneAt, cardFps, perfRecord };
+  };
+
+  if (writerWorker) {
+    writerWorker.onmessage = (ev: MessageEvent) => {
+      const m = ev.data;
+      if (m?.type === "sb_done") {
+        writerInflight = Math.max(0, writerInflight - 1);
+        if (writerSlotResolve && writerInflight < MAX_WRITER_INFLIGHT) {
+          const r = writerSlotResolve;
+          writerSlotResolve = null;
+          r();
+        }
+        const meta = pendingWriterMeta.get(m.sbIdx);
+        if (meta) {
+          pendingWriterMeta.delete(m.sbIdx);
+          finalizeCompletedSb(
+            m.sbIdx,
+            m.doneAt,
+            m.bytesWritten,
+            meta,
+            {
+              inflateMs: m.inflateMs,
+              unshuffleMs: m.unshuffleMs,
+              copyMs: m.copyMs,
+              opfsWriteMs: m.opfsWriteMs,
+            },
+            m.sbIdx + 1 === totalSbsExpected
+          );
+        }
+      } else if (m?.type === "finished") {
+        if (writerFinishedResolve) {
+          const r = writerFinishedResolve;
+          writerFinishedResolve = null;
+          writerFinishedReject = null;
+          r();
+        }
+      } else if (m?.type === "error") {
+        const err = new Error(m.message || "OPFS writer worker error");
+        if (!decodeError) decodeError = err;
+        if (writerSlotResolve) {
+          const r = writerSlotResolve;
+          writerSlotResolve = null;
+          r();
+        }
+        if (writerFinishedReject) {
+          const rej = writerFinishedReject;
+          writerFinishedResolve = null;
+          writerFinishedReject = null;
+          rej(err);
+        }
+      }
+    };
+  }
 
   const processSuperBlock = async (
     sbIdxForBlock: number,
     netMs = 0,
     vidMs = 0,
     slot: 0 | 1 = 0,
-    vidModeLabel = "HW"
-  ) => {
+    vidModeLabel: "HW" | "SW" = "HW",
+    inStats?: SbInputStats
+  ): Promise<void> => {
     const tLdpc0 = performance.now();
     let ldpcMs = 0;
     // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
     if (gpuV2) {
       const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 12, slot);
       ldpcMs = gTim.ldpcMs;
+      lastLdpcMs = ldpcMs;
     } else if (qc && sbLlrs && cwLlr) {
       rsHasErr.fill(1);
       for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
@@ -603,8 +888,43 @@ async function decodeV2ShardToOpfs(
       outPos += V2_RS_K;
     }
     const tRs1 = performance.now();
+    const rsCpuMs = tRs1 - tLdpc1;
 
-    // 3) Hand off decoded Super-Block to Coordinator's ordered VS2Z -> OPFS writer
+    // 3) Hand off decoded Super-Block to dedicated OPFS/VS2Z writer worker (zero-copy transfer, bounded queue)
+    if (isCoordinator && writerWorker) {
+      while (writerInflight >= MAX_WRITER_INFLIGHT && !decodeError) {
+        await new Promise<void>((res) => {
+          writerSlotResolve = res;
+        });
+      }
+      if (decodeError) throw decodeError;
+      const meta: PendingWriterMeta = {
+        sbIdx: sbIdxForBlock,
+        netMs,
+        vidMs,
+        ldpcMs,
+        rsCpuMs,
+        rsRepairedCount,
+        vidModeLabel,
+        writerQueueDepth: writerInflight,
+        inStats,
+      };
+      pendingWriterMeta.set(sbIdxForBlock, meta);
+      writerInflight++;
+      writerWorker.postMessage(
+        {
+          type: "sb",
+          sbIdx: sbIdxForBlock,
+          buffer: sbOut.buffer,
+          byteLength: sbOut.byteLength,
+        },
+        [sbOut.buffer]
+      );
+      return;
+    }
+
+    // Fallback: in-worker sequential write
+    const writerQueueDepth = pendingSbs.size;
     if (isCoordinator) {
       enqueueDecodedSb(sbIdxForBlock, sbOut);
       await writeChain;
@@ -614,8 +934,24 @@ async function decodeV2ShardToOpfs(
         [sbOut.buffer]
       );
     }
-    const tVs2z1 = performance.now();
-    lastTimingNote = `SB#${sbIdxForBlock} [${vidModeLabel}]: net ${Math.round(netMs)}ms · vid ${Math.round(vidMs)}ms · ldpc ${Math.round(ldpcMs)}ms · rs ${Math.round(tRs1 - tLdpc1)}ms (${rsRepairedCount}) · vs2z ${Math.round(tVs2z1 - tRs1)}ms`;
+    finalizeCompletedSb(
+      sbIdxForBlock,
+      nowEpochMs(),
+      writer ? writer.getBytesWritten() : latestBytesWritten,
+      {
+        sbIdx: sbIdxForBlock,
+        netMs,
+        vidMs,
+        ldpcMs,
+        rsCpuMs,
+        rsRepairedCount,
+        vidModeLabel,
+        writerQueueDepth,
+        inStats,
+      },
+      lastVs2zTiming,
+      sbIdxForBlock + 1 === totalSbsExpected
+    );
   };
 
   let isPerSegmentHls = false;
@@ -714,17 +1050,38 @@ async function decodeV2ShardToOpfs(
   };
 
   try {
-    const fetchWithRetry = async (url: string, retries = 4, timeoutMs = 8000): Promise<ArrayBuffer> => {
+    interface FetchResult {
+      data: ArrayBuffer;
+      fetchTotalMs: number;
+      retries: number;
+      timeouts: number;
+      bytes: number;
+    }
+
+    const fetchWithRetryStats = async (url: string, retries = 5, timeoutMs = 6000): Promise<FetchResult> => {
       let lastErr: unknown = null;
+      const tStart = performance.now();
+      let retryCount = 0;
+      let timeoutCount = 0;
       for (let attempt = 0; attempt < retries; attempt++) {
+        if (attempt > 0) retryCount++;
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        const timer = setTimeout(() => {
+          timeoutCount++;
+          ctrl.abort();
+        }, timeoutMs);
         try {
           const r = await fetch(url, { mode: "cors", referrerPolicy: "no-referrer", signal: ctrl.signal });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const ab = await r.arrayBuffer();
           clearTimeout(timer);
-          return ab;
+          return {
+            data: ab,
+            fetchTotalMs: performance.now() - tStart,
+            retries: retryCount,
+            timeouts: timeoutCount,
+            bytes: ab.byteLength,
+          };
         } catch (err) {
           clearTimeout(timer);
           lastErr = err;
@@ -734,6 +1091,10 @@ async function decodeV2ShardToOpfs(
         }
       }
       throw new Error(`Failed to fetch ${url}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
+    };
+
+    const fetchWithRetry = async (url: string, retries = 4, timeoutMs = 8000): Promise<ArrayBuffer> => {
+      return (await fetchWithRetryStats(url, retries, timeoutMs)).data;
     };
 
     const resolveUpstreamUrl = (rawShardUrl: string): { isProxied: boolean; upstream: string } => {
@@ -889,12 +1250,12 @@ async function decodeV2ShardToOpfs(
         }
       }
 
-      const PREFETCH = 12;
-      const inflight = new Map<number, Promise<ArrayBuffer>>();
+      const PREFETCH = 6;
+      const inflight = new Map<number, Promise<FetchResult>>();
       const startFetch = (listIdx: number) => {
         if (listIdx < mySbIndices.length && !inflight.has(listIdx)) {
           const segIdx = warmupSegs + mySbIndices[listIdx];
-          inflight.set(listIdx, fetchWithRetry(segUrls[segIdx]));
+          inflight.set(listIdx, fetchWithRetryStats(segUrls[segIdx]));
         }
       };
       for (let p = 0; p < Math.min(PREFETCH, mySbIndices.length); p++) startFetch(p);
@@ -936,10 +1297,10 @@ async function decodeV2ShardToOpfs(
       };
 
       // Zero-flush continuous pipeline with 2-segment pre-feed, double-buffered WebGPU LDPC overlap,
-      // and automatic failover to multi-threaded SW H.264 if foreground NVDEC throttles (>420ms/SB).
+      // and optional automatic failover to multi-threaded SW H.264 if foreground NVDEC throttles.
       const readyFrames: VideoFrame[] = [];
       let frameAvailResolve: (() => void) | null = null;
-      let usingSwVideo = false;
+      let usingSwVideo = experiments.videoMode === "sw";
       let slowHwStreak = 0;
 
       const createHlsDecoder = (hwAccel: "prefer-hardware" | "prefer-software"): VideoDecoder => {
@@ -964,41 +1325,81 @@ async function decodeV2ShardToOpfs(
         dec.configure({
           ...decoderConfig!,
           hardwareAcceleration: hwAccel,
-          optimizeForLatency: hwAccel === "prefer-hardware",
+          optimizeForLatency:
+            hwAccel === "prefer-hardware" ? experiments.optimizeForLatency : false,
         });
         return dec;
       };
 
-      let hlsDecoder = createHlsDecoder("prefer-hardware");
+      let hlsDecoder = createHlsDecoder(usingSwVideo ? "prefer-software" : "prefer-hardware");
       // Close the unused default videoDecoder created by ensureDecoderConfigured
       if (videoDecoder) {
         (videoDecoder as VideoDecoder).close();
         videoDecoder = null;
       }
 
-      const demuxedCache = new Map<number, EncodedVideoChunk[]>();
-      const getDemuxedSeg = async (idx: number): Promise<{ chunks: EncodedVideoChunk[]; netMs: number }> => {
+      interface CachedSeg {
+        chunks: EncodedVideoChunk[];
+        fetchTotalMs: number;
+        retries: number;
+        timeouts: number;
+        bytes: number;
+        demuxMs: number;
+      }
+      const demuxedCache = new Map<number, CachedSeg>();
+      const getDemuxedSeg = async (
+        idx: number
+      ): Promise<{ seg: CachedSeg; netWaitMs: number; demuxMs: number }> => {
         const cached = demuxedCache.get(idx);
-        if (cached) return { chunks: cached, netMs: 0 };
+        if (cached) return { seg: cached, netWaitMs: 0, demuxMs: 0 };
         startFetch(idx);
         startFetch(idx + PREFETCH);
         const tF0 = performance.now();
-        const raw = await inflight.get(idx)!;
+        const fRes = await inflight.get(idx)!;
         inflight.delete(idx);
-        const netMs = performance.now() - tF0;
-        const chunks = demuxSingleSegment(raw);
-        demuxedCache.set(idx, chunks);
-        return { chunks, netMs };
+        const netWaitMs = performance.now() - tF0;
+        const tD0 = performance.now();
+        const chunks = demuxSingleSegment(fRes.data);
+        const demuxMs = performance.now() - tD0;
+        const seg: CachedSeg = {
+          chunks,
+          fetchTotalMs: fRes.fetchTotalMs,
+          retries: fRes.retries,
+          timeouts: fRes.timeouts,
+          bytes: fRes.bytes,
+          demuxMs,
+        };
+        demuxedCache.set(idx, seg);
+        return { seg, netWaitMs, demuxMs };
       };
 
       let nextSegToFeed = 0;
-      const feedSegIfNeeded = async (targetUpToExclusive: number): Promise<number> => {
-        let totalNet = 0;
+      const feedSegIfNeeded = async (
+        targetUpToExclusive: number
+      ): Promise<{
+        netWaitMs: number;
+        demuxMs: number;
+        fetchTotalMs: number;
+        retries: number;
+        timeouts: number;
+        bytes: number;
+      }> => {
+        let totalNetWait = 0;
+        let totalDemux = 0;
+        let totalFetch = 0;
+        let totalRetries = 0;
+        let totalTimeouts = 0;
+        let totalBytes = 0;
         while (nextSegToFeed < targetUpToExclusive) {
           if (nextSegToFeed < mySbIndices.length) {
-            const { chunks, netMs } = await getDemuxedSeg(nextSegToFeed);
-            totalNet += netMs;
-            for (const ch of chunks) {
+            const { seg, netWaitMs, demuxMs } = await getDemuxedSeg(nextSegToFeed);
+            totalNetWait += netWaitMs;
+            totalDemux += demuxMs;
+            totalFetch += seg.fetchTotalMs;
+            totalRetries += seg.retries;
+            totalTimeouts += seg.timeouts;
+            totalBytes += seg.bytes;
+            for (const ch of seg.chunks) {
               if (decodeError) throw decodeError;
               hlsDecoder.decode(ch);
             }
@@ -1010,7 +1411,14 @@ async function decodeV2ShardToOpfs(
             break;
           }
         }
-        return totalNet;
+        return {
+          netWaitMs: totalNetWait,
+          demuxMs: totalDemux,
+          fetchTotalMs: totalFetch,
+          retries: totalRetries,
+          timeouts: totalTimeouts,
+          bytes: totalBytes,
+        };
       };
 
       try {
@@ -1019,30 +1427,67 @@ async function decodeV2ShardToOpfs(
           await feedSegIfNeeded(Math.min(2, mySbIndices.length + 1));
         }
 
-        // Rolling 8-SB FPS window so startup fetch or 1 brief network hiccup never permanently drags FPS
-        const sbTimes: number[] = [];
         let prevSbTask: Promise<void> | null = null;
-        let lastSbDoneMs = performance.now();
 
         for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
           if (decodeError) throw decodeError;
           const sbIdxNow = mySbIndices[listIdx];
           const slot: 0 | 1 = (listIdx & 1) as 0 | 1;
+          const sbStartAt = nowEpochMs();
+          const visAtStart = workerWindowState.visibilityState;
+          const focusAtStart = workerWindowState.hasFocus;
+          // Capture the video mode that ACTUALLY decodes this SB before any failover switch!
+          const blockVideoMode: "hw" | "sw" = usingSwVideo ? "sw" : "hw";
+          const blockModeLabel: "HW" | "SW" = usingSwVideo ? "SW" : "HW";
           const tVid0 = performance.now();
 
-          // Always keep at least 1 full segment ahead in VideoDecoder's queue (zero flush stalls!)
-          const netMs = await feedSegIfNeeded(listIdx + 2);
+          // Don't block consuming already-ready frames on fetching the next segment!
+          let feedStats = {
+            netWaitMs: 0,
+            demuxMs: 0,
+            fetchTotalMs: 0,
+            retries: 0,
+            timeouts: 0,
+            bytes: 0,
+          };
+          if (nextSegToFeed <= listIdx || readyFrames.length < sbFrames) {
+            feedStats = await feedSegIfNeeded(listIdx + 2);
+          } else {
+            startFetch(listIdx + 1);
+            startFetch(listIdx + PREFETCH);
+          }
+          const ownSegMeta = demuxedCache.get(listIdx);
+
+          let frameWaitMs = 0;
+          let ingestCpuMs = 0;
+          let maxDecodeQueue = hlsDecoder.decodeQueueSize;
+          let maxReadyFrames = readyFrames.length;
 
           // Ingest & close each VideoFrame immediately into sbLlrsBufs[slot]
-          // (runs IN PARALLEL with prevSbTask's GPU LDPC + CPU RS + VS2Z on the other slot!)
+          // (runs IN PARALLEL with prevSbTask's GPU LDPC + CPU RS on the other slot,
+          // and with opfs-writer.worker's VS2Z inflate + OPFS writes!)
           for (let lf = 0; lf < sbFrames; lf++) {
-            while (readyFrames.length === 0 && !decodeError) {
-              await new Promise<void>((res) => {
-                frameAvailResolve = res;
-              });
+            if (hlsDecoder.decodeQueueSize > maxDecodeQueue) {
+              maxDecodeQueue = hlsDecoder.decodeQueueSize;
+            }
+            if (readyFrames.length > maxReadyFrames) {
+              maxReadyFrames = readyFrames.length;
+            }
+            if (readyFrames.length === 0 && !decodeError) {
+              const tFw0 = performance.now();
+              while (readyFrames.length === 0 && !decodeError) {
+                await new Promise<void>((res) => {
+                  frameAvailResolve = res;
+                });
+              }
+              frameWaitMs += performance.now() - tFw0;
             }
             if (decodeError) throw decodeError;
+            if (readyFrames.length > maxReadyFrames) {
+              maxReadyFrames = readyFrames.length;
+            }
             const frame = readyFrames.shift()!;
+            const tIng0 = performance.now();
             try {
               const payloadFidx = sbIdxNow * sbFrames + lf;
               if (gpuV2) {
@@ -1066,28 +1511,26 @@ async function decodeV2ShardToOpfs(
             } finally {
               frame.close();
             }
+            ingestCpuMs += performance.now() - tIng0;
             framesSeen++;
           }
-          const vidMs = Math.max(0, performance.now() - tVid0 - netMs);
+          const vidMs = Math.max(0, performance.now() - tVid0 - feedStats.netWaitMs);
           demuxedCache.delete(listIdx);
 
-          // Wait for previous SB's LDPC/RS/VS2Z to finish before launching this SB's LDPC
+          // Wait for previous SB's LDPC/RS handoff to finish before launching this SB's LDPC
           if (prevSbTask) {
             await prevSbTask;
             prevSbTask = null;
-            const now = performance.now();
-            sbTimes.push(now - lastSbDoneMs);
-            lastSbDoneMs = now;
-            if (sbTimes.length > 8) sbTimes.shift();
           }
 
-          // Detect Windows/NVIDIA foreground NVDEC throttling (>420ms/SB for 2 consecutive SBs)
-          // and seamlessly switch to multi-threaded CPU FFmpeg H.264 on the next keyframe boundary!
-          if (!usingSwVideo) {
-            if (vidMs > 420) {
+          let modeSwitchReason: string | undefined;
+          // Auto failover ONLY when VideoDecoder itself is throttled (frameWaitMs > 400ms) while GPU LDPC is healthy (< 300ms)
+          if (experiments.videoMode === "auto" && !usingSwVideo) {
+            if (frameWaitMs > 400 && lastLdpcMs < 300) {
               slowHwStreak++;
-              if (slowHwStreak >= 2 && listIdx + 1 < mySbIndices.length) {
+              if (slowHwStreak >= 3 && listIdx + 1 < mySbIndices.length) {
                 usingSwVideo = true;
+                modeSwitchReason = `auto_hw_to_sw_after_sb_${sbIdxNow}_frameWaitMs_${Math.round(frameWaitMs)}`;
                 for (const f of readyFrames) f.close();
                 readyFrames.length = 0;
                 if (hlsDecoder.state !== "closed") hlsDecoder.close();
@@ -1099,45 +1542,44 @@ async function decodeV2ShardToOpfs(
             }
           }
 
-          const modeLabel = usingSwVideo ? "SW" : "HW";
-          if (gpuV2) {
-            // Double-buffered: launch LDPC + RS + VS2Z asynchronously so next SB's video decode overlaps!
-            prevSbTask = processSuperBlock(sbIdxNow, netMs, vidMs, slot, modeLabel);
-          } else {
-            await processSuperBlock(sbIdxNow, netMs, vidMs, slot, modeLabel);
-            const now = performance.now();
-            sbTimes.push(now - lastSbDoneMs);
-            lastSbDoneMs = now;
-            if (sbTimes.length > 8) sbTimes.shift();
-          }
+          const sbInStats: SbInputStats = {
+            startAt: sbStartAt,
+            visAtStart,
+            focusAtStart,
+            requestedVideoMode: blockVideoMode,
+            fetchTotalMs: ownSegMeta ? ownSegMeta.fetchTotalMs : feedStats.fetchTotalMs,
+            netWaitMs: feedStats.netWaitMs,
+            fetchRetries: ownSegMeta ? ownSegMeta.retries : feedStats.retries,
+            fetchTimeouts: ownSegMeta ? ownSegMeta.timeouts : feedStats.timeouts,
+            fetchBytes: ownSegMeta ? ownSegMeta.bytes : feedStats.bytes,
+            demuxMs: ownSegMeta ? ownSegMeta.demuxMs : feedStats.demuxMs,
+            frameWaitMs,
+            maxDecodeQueue,
+            maxReadyFrames,
+            ingestCpuMs,
+            gpuWaitMs: 0,
+            vidWallMs: vidMs,
+            modeSwitchReason,
+          };
 
-          const now = performance.now();
-          if (sbTimes.length > 0 && (now - lastProgressMs > 750 || listIdx + 1 === mySbIndices.length)) {
-            lastProgressMs = now;
-            const windowMs = sbTimes.reduce((a, b) => a + b, 0);
-            const rollingFps = Math.round(((sbTimes.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10;
-            post({
-              type: "progress",
-              shardIndex,
-              totalShards,
-              shardId: shard.id,
-              status: "decoding",
-              framesDecoded: framesSeen,
-              totalFrames: shard.frames,
-              fps: rollingFps,
-              rsCorrectedBytes: totalRsCorrected,
-              verifiedShards: verifiedSoFar,
-              cachedShards: cachedSoFar,
-              decodeBackend: gpuV2 ? "webgpu" : "cpu",
-              decodeGpuLabel: gpuV2?.adapterLabel || undefined,
-              timingNote: lastTimingNote || undefined,
-            });
+          if (gpuV2) {
+            prevSbTask = processSuperBlock(sbIdxNow, feedStats.netWaitMs, vidMs, slot, blockModeLabel, sbInStats);
+          } else {
+            await processSuperBlock(sbIdxNow, feedStats.netWaitMs, vidMs, slot, blockModeLabel, sbInStats);
           }
         }
 
         if (prevSbTask) {
           await prevSbTask;
           prevSbTask = null;
+        }
+        // Wait for dedicated OPFS/VS2Z writer worker to flush and close cleanly before completing!
+        if (writerWorker && !decodeError) {
+          await new Promise<void>((resolve, reject) => {
+            writerFinishedResolve = resolve;
+            writerFinishedReject = reject;
+            writerWorker!.postMessage({ type: "finish" });
+          });
         }
       } finally {
         for (const f of readyFrames) f.close();
@@ -1170,6 +1612,10 @@ async function decodeV2ShardToOpfs(
     if (decodeError) throw decodeError;
   } finally {
     gpuV2?.destroy();
+    if (writerWorker) {
+      writerWorker.terminate();
+      writerWorker = null;
+    }
     if (writer) await writer.close();
   }
 
@@ -1179,16 +1625,29 @@ async function decodeV2ShardToOpfs(
 self.onmessage = async (
   event: MessageEvent<{
     type: string;
-    manifest: XManifest;
-    manifestKey: string;
+    manifest?: XManifest;
+    manifestKey?: string;
     shardIndices?: number[];
     saveManifest?: boolean;
     v2WorkerIndex?: number;
     v2WorkerCount?: number;
     v2SinkPort?: MessagePort;
     v2SourcePorts?: MessagePort[];
+    perfEnabled?: boolean;
+    runId?: string;
+    experiments?: PerfExperiments;
+    ts?: number;
+    visibilityState?: string;
+    hasFocus?: boolean;
   }>
 ) => {
+  if (event.data?.type === "window_state") {
+    workerWindowState.visibilityState = event.data.visibilityState ?? workerWindowState.visibilityState;
+    workerWindowState.hasFocus = event.data.hasFocus ?? workerWindowState.hasFocus;
+    workerWindowState.lastChangeTs = event.data.ts ?? nowEpochMs();
+    return;
+  }
+
   const {
     type,
     manifest,
@@ -1199,8 +1658,11 @@ self.onmessage = async (
     v2WorkerCount = 1,
     v2SinkPort,
     v2SourcePorts,
+    perfEnabled = false,
+    runId = "",
+    experiments = { videoMode: "auto", uiMode: "normal", optimizeForLatency: true },
   } = event.data;
-  if (type !== "start") return;
+  if (type !== "start" || !manifest || !manifestKey) return;
 
   const t0 = performance.now();
   let verifiedShards = 0;
@@ -1257,7 +1719,10 @@ self.onmessage = async (
           v2WorkerIndex,
           v2WorkerCount,
           v2SinkPort,
-          v2SourcePorts
+          v2SourcePorts,
+          perfEnabled,
+          runId,
+          experiments
         );
         verifiedShards++;
         totalRsCorrectedBytes += v2Res.rsCorrectedBytes;

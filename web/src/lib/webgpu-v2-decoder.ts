@@ -292,14 +292,15 @@ fn decodeBatch(
 ) {
   let localCw = wgid.x;
   let tid = lid.x; // 16 threads = 1 native Intel SIMD16 / half-warp handling 4 lanes (tid, +16, +32, +48)!
-  let totalCw = batchMeta.y;
+  let startCw = batchMeta.x;
+  let endCw = batchMeta.y;
   let maxIter = batchMeta.z;
   let numWg = batchMeta.w;
 
   let qBaseCw = localCw * EB * Z_QTR;
   let postBaseCw = localCw * N_QTRS;
 
-  for (var cwIdx: u32 = localCw; cwIdx < totalCw; cwIdx = cwIdx + numWg) {
+  for (var cwIdx: u32 = startCw + localCw; cwIdx < endCw; cwIdx = cwIdx + numWg) {
     let baseOff = cwBaseOffsets[cwIdx];
 
     // 0) Zero-modulo incremental load from 27.8 MB i8x4 sbLlrs into 1.05 MB i8x4 llrBuf!
@@ -531,7 +532,7 @@ export class WebGpuV2Decoder {
   private postBuf: any;
   private outWordsBuf: any;
   private outConvergedBuf: any;
-  private batchMetaBuf: any;
+  private batchMetaBufs: any[];
   private gfTablesBuf: any;
   private outRsErrBuf: any;
 
@@ -540,7 +541,7 @@ export class WebGpuV2Decoder {
   private readRsErrBuf: any;
 
   private borderBindGroups: [any, any];
-  private ldpcBindGroups: [any, any];
+  private ldpcBindGroups: [any[], any[]];
   private rsSyndromeBindGroup: any;
 
   private constructor(device: any, nb: number, kb: number, Z: number, dv: number, adapterLabel = "") {
@@ -737,10 +738,15 @@ export class WebGpuV2Decoder {
       size: outConvBytes,
       usage: GPU_USAGE.COPY_DST | GPU_USAGE.MAP_READ,
     });
-    this.batchMetaBuf = device.createBuffer({
-      size: 16,
-      usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
-    });
+    // 7 pre-allocated chunk uniform buffers (512 codewords/chunk -> ~16ms per GPU submit, WDDM preemption friendly!)
+    const CHUNK_CWS = 512;
+    const numChunks = Math.ceil(V2_N_LDPC_PER_SB / CHUNK_CWS);
+    this.batchMetaBufs = Array.from({ length: numChunks }, () =>
+      device.createBuffer({
+        size: 16,
+        usage: GPU_USAGE.UNIFORM | GPU_USAGE.COPY_DST,
+      })
+    );
 
     this.borderBindGroups = [0, 1].map((slot) =>
       device.createBindGroup({
@@ -756,21 +762,23 @@ export class WebGpuV2Decoder {
     ) as [any, any];
 
     this.ldpcBindGroups = [0, 1].map((slot) =>
-      device.createBindGroup({
-        layout: this.ldpcPipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.sbLlrsBufs[slot] } },
-          { binding: 1, resource: { buffer: this.graphBuf } },
-          { binding: 2, resource: { buffer: this.cwBaseOffsetsBuf } },
-          { binding: 3, resource: { buffer: this.qBuf } },
-          { binding: 4, resource: { buffer: this.rBuf } },
-          { binding: 5, resource: { buffer: this.postBuf } },
-          { binding: 6, resource: { buffer: this.outWordsBuf } },
-          { binding: 7, resource: { buffer: this.outConvergedBuf } },
-          { binding: 8, resource: { buffer: this.batchMetaBuf } },
-        ],
-      })
-    ) as [any, any];
+      this.batchMetaBufs.map((metaBuf) =>
+        device.createBindGroup({
+          layout: this.ldpcPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.sbLlrsBufs[slot] } },
+            { binding: 1, resource: { buffer: this.graphBuf } },
+            { binding: 2, resource: { buffer: this.cwBaseOffsetsBuf } },
+            { binding: 3, resource: { buffer: this.qBuf } },
+            { binding: 4, resource: { buffer: this.rBuf } },
+            { binding: 5, resource: { buffer: this.postBuf } },
+            { binding: 6, resource: { buffer: this.outWordsBuf } },
+            { binding: 7, resource: { buffer: this.outConvergedBuf } },
+            { binding: 8, resource: { buffer: metaBuf } },
+          ],
+        })
+      )
+    ) as [any[], any[]];
 
     this.rsSyndromeBindGroup = device.createBindGroup({
       layout: this.rsSyndromePipeline.getBindGroupLayout(0),
@@ -874,19 +882,28 @@ export class WebGpuV2Decoder {
     slot: 0 | 1 = 0
   ): Promise<{ gpuInMs: number; ldpcMs: number; rsGpuMs: number }> {
     const t0 = performance.now();
-    this.device.queue.writeBuffer(
-      this.batchMetaBuf,
-      0,
-      new Uint32Array([0, V2_N_LDPC_PER_SB, maxIter, BATCH_SIZE])
-    );
+    // Submit 7 short (~16ms) compute chunks instead of 1 monolithic 135ms dispatch
+    // so Windows WDDM / DWM 60Hz compositor never deprioritizes or starves the WebGPU queue!
+    const CHUNK_CWS = 512;
+    const numChunks = this.batchMetaBufs.length;
+    for (let c = 0; c < numChunks; c++) {
+      const startCw = c * CHUNK_CWS;
+      const endCw = Math.min(V2_N_LDPC_PER_SB, startCw + CHUNK_CWS);
+      this.device.queue.writeBuffer(
+        this.batchMetaBufs[c],
+        0,
+        new Uint32Array([startCw, endCw, maxIter, BATCH_SIZE])
+      );
+      const chunkEnc = this.device.createCommandEncoder();
+      const ldpcPass = chunkEnc.beginComputePass();
+      ldpcPass.setPipeline(this.ldpcPipeline);
+      ldpcPass.setBindGroup(0, this.ldpcBindGroups[slot][c]);
+      ldpcPass.dispatchWorkgroups(BATCH_SIZE);
+      ldpcPass.end();
+      this.device.queue.submit([chunkEnc.finish()]);
+    }
 
     const enc = this.device.createCommandEncoder();
-    const ldpcPass = enc.beginComputePass();
-    ldpcPass.setPipeline(this.ldpcPipeline);
-    ldpcPass.setBindGroup(0, this.ldpcBindGroups[slot]);
-    ldpcPass.dispatchWorkgroups(BATCH_SIZE);
-    ldpcPass.end();
-
     const rsPass = enc.beginComputePass();
     rsPass.setPipeline(this.rsSyndromePipeline);
     rsPass.setBindGroup(0, this.rsSyndromeBindGroup);
@@ -952,7 +969,9 @@ export class WebGpuV2Decoder {
     this.postBuf?.destroy();
     this.outWordsBuf?.destroy();
     this.outConvergedBuf?.destroy();
-    this.batchMetaBuf?.destroy();
+    if (this.batchMetaBufs) {
+      for (const b of this.batchMetaBufs) b?.destroy();
+    }
     this.gfTablesBuf?.destroy();
     this.outRsErrBuf?.destroy();
     this.readWordsBuf?.destroy();

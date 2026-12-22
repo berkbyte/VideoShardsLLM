@@ -645,14 +645,18 @@ function computeBitLlr(m: number, s0: number[], s1: number[], inv2Var: number): 
 /**
  * Decompress a single VS2Z block using synchronous fflate.unzlibSync (zero Blink stream backpressure stalls!) + unshuffle.
  */
-export async function vs2zDecompressBlock(
+export function vs2zDecompressBlockTimed(
   xformId: number,
   rawLen: number,
   compSlice: Uint8Array
-): Promise<Uint8Array> {
+): { data: Uint8Array; inflateMs: number; unshuffleMs: number } {
+  const t0 = performance.now();
   const decomp = unzlibSync(compSlice);
+  const t1 = performance.now();
 
-  if (xformId === 0) return decomp;
+  if (xformId === 0) {
+    return { data: decomp, inflateMs: t1 - t0, unshuffleMs: 0 };
+  }
   const stride = xformId === 1 ? 2 : xformId === 2 ? 4 : 0;
   if (stride === 0) throw new Error(`Unknown VS2Z transform ID: ${xformId}`);
 
@@ -666,5 +670,14 @@ export async function vs2zDecompressBlock(
     }
   }
   for (let i = aligned; i < rawLen; i++) out[i] = decomp[i];
-  return out;
+  const t2 = performance.now();
+  return { data: out, inflateMs: t1 - t0, unshuffleMs: t2 - t1 };
+}
+
+export async function vs2zDecompressBlock(
+  xformId: number,
+  rawLen: number,
+  compSlice: Uint8Array
+): Promise<Uint8Array> {
+  return vs2zDecompressBlockTimed(xformId, rawLen, compSlice).data;
 }
