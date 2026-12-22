@@ -77,6 +77,7 @@ export function VideoShardsStudio() {
   const [totalFrames, setTotalFrames] = useState(0);
   const [decodeFps, setDecodeFps] = useState(0);
   const [decodeBackend, setDecodeBackend] = useState<"webgpu" | "cpu" | null>(null);
+  const [decodeGpuLabel, setDecodeGpuLabel] = useState<string | null>(null);
   const [rsRepairedBytes, setRsRepairedBytes] = useState(0);
   const [verifiedShards, setVerifiedShards] = useState(0);
   const [cachedShards, setCachedShards] = useState(0);
@@ -238,6 +239,7 @@ export function VideoShardsStudio() {
             if (msg.type === "progress") {
               setActiveShardIdx(msg.shardIndex);
               if (msg.decodeBackend) setDecodeBackend(msg.decodeBackend);
+              if (msg.decodeGpuLabel) setDecodeGpuLabel(msg.decodeGpuLabel);
               if (msg.lastShardSha256) setLastSha256(msg.lastShardSha256);
               if (msg.timingNote) setTimingNote(msg.timingNote);
 
@@ -750,7 +752,9 @@ export function VideoShardsStudio() {
                   <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
                     <div className="text-[10px] text-[#6B7280]">Backend</div>
                     <div className="font-mono font-bold uppercase text-[#7C3AED]">
-                      {decodeBackend || (activeManifest?.v === 2 ? "QC-LDPC" : "WebGPU")}
+                      {decodeBackend === "webgpu" && decodeGpuLabel
+                        ? `WebGPU · ${decodeGpuLabel}`
+                        : decodeBackend || (activeManifest?.v === 2 ? "QC-LDPC" : "WebGPU")}
                     </div>
                   </div>
                 </div>

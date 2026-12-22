@@ -510,6 +510,7 @@ fn checkRsSyndromes(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 export class WebGpuV2Decoder {
+  readonly adapterLabel: string;
   private device: any;
   private samplePipeline: any;
   private borderPipeline: any;
@@ -542,7 +543,8 @@ export class WebGpuV2Decoder {
   private ldpcBindGroup: any;
   private rsSyndromeBindGroup: any;
 
-  private constructor(device: any, nb: number, kb: number, Z: number, dv: number) {
+  private constructor(device: any, nb: number, kb: number, Z: number, dv: number, adapterLabel = "") {
+    this.adapterLabel = adapterLabel;
     this.device = device;
     const mb = nb - kb;
     const { dataCBlk, dataShifts } = buildV2QcProtograph(nb, kb, Z, dv, V2_LDPC_SEED);
@@ -793,9 +795,11 @@ export class WebGpuV2Decoder {
           maxStorageBufferBindingSize: Math.min(maxBuf, 134217728),
         },
       });
+      const rawInfo = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : null);
+      const adapterLabel = String(rawInfo?.vendor || rawInfo?.description || "").toUpperCase().slice(0, 16);
       // Validate shader modules asynchronously so any WGSL error cleanly falls back to CPU
       device.pushErrorScope?.("validation");
-      const inst = new WebGpuV2Decoder(device, nb, kb, Z, dv);
+      const inst = new WebGpuV2Decoder(device, nb, kb, Z, dv, adapterLabel);
       const valErr = await device.popErrorScope?.();
       if (valErr) {
         console.warn("[WebGpuV2Decoder] Validation error, falling back to CPU:", valErr.message);

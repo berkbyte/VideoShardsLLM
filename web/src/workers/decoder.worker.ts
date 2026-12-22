@@ -480,9 +480,15 @@ async function decodeV2ShardToOpfs(
     }
     if (blockTasks.length > 0) {
       const rawBlocks = await Promise.all(blockTasks);
-      for (const rawBlock of rawBlocks) {
-        await writer.writeChunk(rawBlock);
+      let totalRaw = 0;
+      for (const b of rawBlocks) totalRaw += b.byteLength;
+      const mergedRaw = new Uint8Array(totalRaw);
+      let off = 0;
+      for (const b of rawBlocks) {
+        mergedRaw.set(b, off);
+        off += b.byteLength;
       }
+      await writer.writeChunk(mergedRaw);
     }
 
     if (pos > 0) {
@@ -704,17 +710,22 @@ async function decodeV2ShardToOpfs(
   };
 
   try {
-    const fetchWithRetry = async (url: string, retries = 3): Promise<ArrayBuffer> => {
+    const fetchWithRetry = async (url: string, retries = 4, timeoutMs = 8000): Promise<ArrayBuffer> => {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < retries; attempt++) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         try {
-          const r = await fetch(url, { mode: "cors", referrerPolicy: "no-referrer" });
+          const r = await fetch(url, { mode: "cors", referrerPolicy: "no-referrer", signal: ctrl.signal });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          return await r.arrayBuffer();
+          const ab = await r.arrayBuffer();
+          clearTimeout(timer);
+          return ab;
         } catch (err) {
+          clearTimeout(timer);
           lastErr = err;
           if (attempt + 1 < retries) {
-            await new Promise((res) => setTimeout(res, 500 * (attempt + 1)));
+            await new Promise((res) => setTimeout(res, 300 * (attempt + 1)));
           }
         }
       }
@@ -874,7 +885,7 @@ async function decodeV2ShardToOpfs(
         }
       }
 
-      const PREFETCH = 8;
+      const PREFETCH = 12;
       const inflight = new Map<number, Promise<ArrayBuffer>>();
       const startFetch = (listIdx: number) => {
         if (listIdx < mySbIndices.length && !inflight.has(listIdx)) {
@@ -957,10 +968,13 @@ async function decodeV2ShardToOpfs(
           nextChunks = demuxSingleSegment(firstRaw);
         }
 
+        // Rolling 8-SB FPS window so startup fetch or 1 brief network hiccup never permanently drags FPS
+        const sbTimes: number[] = [];
         for (let listIdx = 0; listIdx < mySbIndices.length; listIdx++) {
           if (decodeError) throw decodeError;
           const sbIdxNow = mySbIndices[listIdx];
-          const tNet0 = performance.now();
+          const tSbStart = performance.now();
+          const tNet0 = tSbStart;
           let netMs = 0;
 
           const tVid0 = performance.now();
@@ -1028,9 +1042,13 @@ async function decodeV2ShardToOpfs(
           await processSuperBlock(sbIdxNow, netMs, Math.max(0, vidMs));
 
           const now = performance.now();
+          sbTimes.push(now - tSbStart);
+          if (sbTimes.length > 8) sbTimes.shift();
+          const windowMs = sbTimes.reduce((a, b) => a + b, 0);
+          const rollingFps = Math.round(((sbTimes.length * sbFrames) / Math.max(0.001, windowMs / 1000)) * 10) / 10;
+
           if (now - lastProgressMs > 200 || listIdx + 1 === mySbIndices.length) {
             lastProgressMs = now;
-            const elapsedSec = Math.max(0.001, (now - decodeStartMs) / 1000);
             post({
               type: "progress",
               shardIndex,
@@ -1039,11 +1057,12 @@ async function decodeV2ShardToOpfs(
               status: "decoding",
               framesDecoded: framesSeen,
               totalFrames: shard.frames,
-              fps: Math.round((framesSeen / elapsedSec) * 10) / 10,
+              fps: rollingFps,
               rsCorrectedBytes: totalRsCorrected,
               verifiedShards: verifiedSoFar,
               cachedShards: cachedSoFar,
               decodeBackend: gpuV2 ? "webgpu" : "cpu",
+              decodeGpuLabel: gpuV2?.adapterLabel || undefined,
               timingNote: lastTimingNote || undefined,
             });
           }
