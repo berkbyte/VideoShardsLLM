@@ -970,7 +970,8 @@ async function decodeV2ShardToOpfs(
           }
 
           if (listIdx + 1 < mySbIndices.length) {
-            startFetch(listIdx + 1 + PREFETCH);
+            startFetch(listIdx + PREFETCH);
+            startFetch(listIdx + 1);
             const tF0 = performance.now();
             const nextRaw = await inflight.get(listIdx + 1)!;
             inflight.delete(listIdx + 1);
