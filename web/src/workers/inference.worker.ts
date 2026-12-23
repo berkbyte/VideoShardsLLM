@@ -2,9 +2,9 @@
 
 import {
   AutoModelForCausalLM,
-  AutoProcessor,
   AutoTokenizer,
   Gemma4ForConditionalGeneration,
+  Gemma4Processor,
   TextStreamer,
   env,
 } from "@huggingface/transformers";
@@ -226,8 +226,8 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   });
 
   if (isGemma4Model) {
-    processor = await AutoProcessor.from_pretrained(manifest.model_id);
-    tokenizer = processor.tokenizer;
+    processor = await Gemma4Processor.from_pretrained(manifest.model_id);
+    tokenizer = processor.tokenizer ?? (await AutoTokenizer.from_pretrained(manifest.model_id));
   } else {
     tokenizer = await AutoTokenizer.from_pretrained(manifest.model_id);
   }
@@ -376,7 +376,7 @@ async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
       enable_thinking: false,
       add_generation_prompt: true,
     });
-    inputs = (await processor(prompt, undefined, undefined, {
+    inputs = (await processor(prompt, null, null, {
       add_special_tokens: false,
     })) as Record<string, unknown>;
   } else {
