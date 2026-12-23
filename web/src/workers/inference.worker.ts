@@ -5,6 +5,8 @@ import {
   AutoTokenizer,
   Gemma4ForConditionalGeneration,
   Gemma4Processor,
+  InterruptableStoppingCriteria,
+  RawImage,
   TextStreamer,
   env,
 } from "@huggingface/transformers";
@@ -26,6 +28,7 @@ let model: any = null;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 let activeDevice: "webgpu" | "wasm" = "webgpu";
 let opfsFilesServed = 0;
+let activeStoppingCriteria: InterruptableStoppingCriteria | null = null;
 
 /**
  * Intercept all fetch calls inside the inference worker.
@@ -369,18 +372,68 @@ async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
     ...trimmedHistory,
   ];
 
-  // Apply chat template (Gemma 4 uses AutoProcessor; Qwen3 uses AutoTokenizer)
+  // Apply chat template (Gemma 4 uses Gemma4Processor with multimodal image/audio; Qwen3 uses AutoTokenizer)
   let inputs: Record<string, unknown>;
   if (isGemma4Model && processor) {
-    const prompt = processor.apply_chat_template(promptMessages, {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const rawImages: any[] = [];
+    const audioArrays: Float32Array[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const multimodalMessages: any[] = [];
+
+    for (const msg of promptMessages) {
+      const atts = msg.attachments ?? [];
+      const textParts: string[] = [];
+      for (const a of atts) {
+        if (a.kind === "text" && a.textContent) {
+          textParts.push(`[File: ${a.name}]\n${a.textContent}`);
+        }
+      }
+      if (msg.content) textParts.push(msg.content);
+      const combinedText = textParts.join("\n\n");
+
+      const mediaAtts = atts.filter((a) => a.kind === "image" || a.kind === "audio");
+      if (msg.role === "user" && mediaAtts.length > 0) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const contentItems: any[] = [];
+        for (const a of mediaAtts) {
+          if (a.kind === "image" && a.dataUrl) {
+            const img = await RawImage.read(a.dataUrl);
+            rawImages.push(img);
+            contentItems.push({ type: "image" });
+          } else if (a.kind === "audio" && a.audioPcm && a.audioPcm.length > 0) {
+            audioArrays.push(a.audioPcm);
+            contentItems.push({ type: "audio" });
+          }
+        }
+        if (combinedText) {
+          contentItems.push({ type: "text", text: combinedText });
+        }
+        multimodalMessages.push({ role: msg.role, content: contentItems });
+      } else {
+        multimodalMessages.push({ role: msg.role, content: combinedText });
+      }
+    }
+
+    const prompt = processor.apply_chat_template(multimodalMessages, {
       enable_thinking: false,
       add_generation_prompt: true,
     });
-    inputs = (await processor(prompt, null, null, {
-      add_special_tokens: false,
-    })) as Record<string, unknown>;
+    inputs = (await processor(
+      prompt,
+      rawImages.length > 0 ? rawImages : null,
+      audioArrays.length > 0 ? audioArrays : null,
+      { add_special_tokens: false }
+    )) as Record<string, unknown>;
   } else {
-    inputs = tokenizer.apply_chat_template(promptMessages, {
+    const textMessages = promptMessages.map((msg) => {
+      const textAtts = (msg.attachments ?? [])
+        .filter((a) => a.kind === "text" && a.textContent)
+        .map((a) => `[File: ${a.name}]\n${a.textContent}`);
+      const content = textAtts.length > 0 ? `${textAtts.join("\n\n")}\n\n${msg.content}` : msg.content;
+      return { role: msg.role, content };
+    });
+    inputs = tokenizer.apply_chat_template(textMessages, {
       add_generation_prompt: true,
       return_dict: true,
       enable_thinking: false,
@@ -411,14 +464,21 @@ async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
     },
   });
 
-  await model.generate({
-    ...(inputs as Record<string, unknown>),
-    max_new_tokens: maxNewTokens,
-    do_sample: true,
-    temperature: 0.6,
-    top_p: 0.9,
-    streamer,
-  } as Parameters<typeof model.generate>[0]);
+  activeStoppingCriteria = new InterruptableStoppingCriteria();
+
+  try {
+    await model.generate({
+      ...(inputs as Record<string, unknown>),
+      max_new_tokens: maxNewTokens,
+      do_sample: true,
+      temperature: 0.6,
+      top_p: 0.9,
+      streamer,
+      stopping_criteria: activeStoppingCriteria,
+    } as Parameters<typeof model.generate>[0]);
+  } finally {
+    activeStoppingCriteria = null;
+  }
 
   const totalSec = Math.max(0.001, (performance.now() - (firstTokenTime || genStart)) / 1000);
   const finalTps = Math.round((tokenCount / totalSec) * 10) / 10;
@@ -437,6 +497,8 @@ self.onmessage = async (event: MessageEvent) => {
       await loadModelFromOpfs(data.manifest, data.manifestKey);
     } else if (data.type === "generate") {
       await generateReply(data.messages, data.maxNewTokens ?? 256);
+    } else if (data.type === "interrupt") {
+      activeStoppingCriteria?.interrupt();
     }
   } catch (err) {
     self.postMessage({

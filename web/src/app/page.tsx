@@ -13,7 +13,7 @@ const SITE_URL = (
 export const metadata: Metadata = {
   title: "VideoShardsLLM — AI Models Stored Inside X Videos",
   description:
-    "Zero model servers, zero installs. Stream Qwen3-4B (4K v2) or Qwen3-1.7B (1080p v1) straight from X videos via WebCodecs and run locally on your browser's WebGPU.",
+    "Zero model servers, zero installs. Stream Google Gemma 4 E2B (4K v2), Qwen3-4B (4K v2), or Qwen3-1.7B (1080p v1) straight from X videos via WebCodecs and run locally on your browser's WebGPU.",
   openGraph: {
     type: "website",
     url: SITE_URL,

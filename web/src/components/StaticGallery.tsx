@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { XMarkIcon } from "@/components/ArtVectors";
+import { SiteHeader } from "@/components/SiteHeader";
 import type { XManifest } from "@/lib/types";
 
 interface ExhibitItem {
@@ -152,49 +153,7 @@ export function StaticGallery() {
   return (
     <div ref={containerRef} className="min-h-screen bg-[#FAF8F4] text-[#14171F] flex flex-col">
       {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <div className="flex items-center gap-3">
-            <a
-              href="/"
-              className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#14171F] text-white hover:bg-[#2563EB] transition"
-            >
-              <XMarkIcon className="h-4 w-4" />
-            </a>
-            <div className="flex items-baseline gap-2">
-              <span className="font-bold tracking-tight text-base">Static Gallery</span>
-              <span className="hidden sm:inline-block rounded-full bg-[#F5F3FF] border border-[#7C3AED]/25 px-2 py-0.5 text-[11px] font-medium text-[#7C3AED]">
-                Museum of Video-Hosted AI Weights
-              </span>
-            </div>
-          </div>
-
-          <nav className="flex items-center gap-2 text-xs font-medium">
-            <a
-              href="/"
-              className="rounded-lg border border-[#2563EB]/30 bg-[#EFF6FF] px-3 py-1.5 font-semibold text-[#2563EB] hover:bg-[#DBEAFE] transition"
-            >
-              ← Back to Studio
-            </a>
-            <a
-              href="https://www.alphaxiv.org/abs/2612.videoshardsllm"
-              target="_blank"
-              rel="noreferrer"
-              className="hidden sm:inline-block rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#2563EB]/50 transition"
-            >
-              Paper
-            </a>
-            <a
-              href="https://github.com/berkbyte/VideoShardsLLM"
-              target="_blank"
-              rel="noreferrer"
-              className="hidden sm:inline-block rounded-lg border border-[#E5E0D5] bg-white px-2.5 py-1.5 text-[#374151] hover:border-[#14171F]/50 transition"
-            >
-              GitHub
-            </a>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader activeTab="gallery" />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 space-y-8">
         {/* Museum Intro Banner */}

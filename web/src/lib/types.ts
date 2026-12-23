@@ -143,7 +143,22 @@ export type DecoderWorkerOutMessage =
   | DecoderCompleteEvent
   | DecoderErrorEvent;
 
+export interface ChatAttachment {
+  id: string;
+  kind: "image" | "audio" | "text";
+  name: string;
+  mimeType: string;
+  size: number;
+  /** Data URL for image/audio preview & download, or RawImage loading */
+  dataUrl?: string;
+  /** 16kHz mono PCM Float32Array for audio attachments */
+  audioPcm?: Float32Array;
+  /** Text content for .txt / .md / code files */
+  textContent?: string;
+}
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
+  attachments?: ChatAttachment[];
 }
