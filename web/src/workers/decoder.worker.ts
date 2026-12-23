@@ -839,7 +839,9 @@ async function decodeV2ShardToOpfs(
     const tLdpc0 = performance.now();
     let ldpcMs = 0;
     const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
-    const iterSchedule = gpuV2 ? [12, 35, 64] : [20, 45];
+    // Early-exit WGSL LDPC exits converged codewords at iter 0..4, so maxIter=24
+    // only spends extra work on hard codewords while slashing RS erasure counts ~30x.
+    const iterSchedule = gpuV2 ? [24, 48, 80] : [24, 50];
     let rsRepairedCount = 0;
     let rsCpuMs = 0;
     let decodedOk = false;
@@ -847,6 +849,7 @@ async function decodeV2ShardToOpfs(
 
     for (let attempt = 0; attempt < iterSchedule.length; attempt++) {
       const iterLimit = iterSchedule[attempt];
+      const hasMoreAttempts = attempt + 1 < iterSchedule.length;
       const tAttemptLdpc0 = performance.now();
       // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
       if (gpuV2) {
@@ -890,8 +893,15 @@ async function decodeV2ShardToOpfs(
             erasePos.push(sym);
           }
         }
+        // Guard against silent RS(255,245) miscorrection when erasure count approaches nsym=10:
+        // if we still have higher-iteration LDPC attempts left, retry LDPC instead of risking miscorrection.
+        if (hasMoreAttempts && erasePos.length > 4) {
+          lastFailCw = i;
+          attemptOk = false;
+          break;
+        }
         const nErr = rsDecodeWithErasures(rsCw, rsNsym, erasePos);
-        if (nErr < 0) {
+        if (nErr < 0 || (hasMoreAttempts && nErr > 4)) {
           lastFailCw = i;
           attemptOk = false;
           break;
@@ -1082,7 +1092,7 @@ async function decodeV2ShardToOpfs(
       bytes: number;
     }
 
-    const fetchWithRetryStats = async (url: string, retries = 5, timeoutMs = 6000): Promise<FetchResult> => {
+    const fetchWithRetryStats = async (url: string, retries = 6, timeoutMs = 15000): Promise<FetchResult> => {
       let lastErr: unknown = null;
       const tStart = performance.now();
       let retryCount = 0;
