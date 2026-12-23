@@ -80,7 +80,7 @@ cd web && npm install && npm run dev
 - **100% Bit-Exact Recovery** under aggressive `libx264 -pix_fmt yuv420p -crf 27 -maxrate 4500k -bufsize 9000k` re-compression (`0` failed frames, `0` RS errors on both `Qwen3-0.6B` and `Qwen3-1.7B`).
 - **Live CDN Verification:** All 28 `Qwen3-1.7B` 1080p MP4 shards (1.37 GB raw / 11.59 GB MP4) uploaded to `video.twimg.com` and verified post-transcode via frame-0 `shard_id` probing.
 - **Real-Time WebGPU v2-4K Decoder (`72–76 FPS` Foreground):** Zero-copy `importExternalTexture` + 7×16 ms WDDM-friendly chunked SIMD16 QC-IRA-LDPC WGSL shaders + GPU RS syndrome verification + dedicated `opfs-writer.worker.ts` — eliminating 8–9× Windows foreground WebGPU throttling (`15.1 FPS → 72–76 FPS`, 97.6% parity with minimized throughput) and delivering **Cached — Instant Boot** via OPFS with **0 runtime requests to `huggingface.co`**.
-- **Multimodal Google Gemma 4 E2B Support:** Full `onnx-community/gemma-4-E2B-it-qat-mobile-ONNX` (`2.42 GiB → 2.02 GiB` VS2Z) encoded into **one single 47m 24s 4K video** (`946` Super-Blocks, `8.61 GB` upload MP4) and executed locally via `@huggingface/transformers` v4 (`Gemma4ForConditionalGeneration`).
+- **Multimodal Google Gemma 4 E2B Support:** Full `onnx-community/gemma-4-E2B-it-qat-mobile-ONNX` (`2.42 GiB → 2.02 GiB` VS2Z) encoded into **one single 47m 24s 4K video** (`946` Super-Blocks, `8.44 GB` upload MP4, live on X: `2135858378761273791`) and executed locally via `@huggingface/transformers` v4 (`Gemma4ForConditionalGeneration`).
 
 ---
 

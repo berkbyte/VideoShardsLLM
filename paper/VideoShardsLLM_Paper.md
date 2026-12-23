@@ -174,7 +174,7 @@ While `v1` (`8×8` binary Luma @ 30 fps) achieves 100% bit-exact recovery at `2.
 | **`v11` Armored** | `1080p` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,96)` | Stress `-crf 28 4000k` | `33.78 KB` | `202.7` | `91.5 min` (1 vid) | `194 min` (2 vids) | **0 LDPC / 0 RS ✓** |
 | **`v12` `PAS-12`** | `1080p` `4×4` Shell PAS-12 @ 6fps + Bayes LLR | X 1080p (`3.84 Mbps`) | `43.16 KB` | `259.0` | **`71.6 min` (`1.92 GB`, `1.41×`)** | `152 min` (2 vids) | **100% SHA-256 ✓** |
 | **`v2-4K` Zırhlı** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,88)`** | **LIVE X 4K (`19.94 Mbps`)** | **`124.65 KB`** | **`747.9`** | **`24.8 min` (1 vid)** | **`52.8 min` (1 vid, 19k f)** | **0 LDPC / 0 RS ✓** |
-| **`v2-4K` Gemma 4 E2B** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,88)`** | **4K `8.61 GB` Upload MP4** | **`124.65 KB`** | **`747.9`** | — | **`47.4 min` (1 vid, 17k f, 946 SBs)** | **0 LDPC / 0 RS ✓** |
+| **`v2-4K` Gemma 4 E2B** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,88)`** | **4K `8.44 GB` Upload MP4** | **`124.65 KB`** | **`747.9`** | — | **`47.4 min` (1 vid, 17k f, 946 SBs)** | **Live X Bit-Exact ✓** |
 | **`v2-4K` Turbo** | **`4K` `4×4` PAM-8 @ 6fps + `QC-LDPC(128,96)`** | **LIVE X 4K (`19.94 Mbps`)** | **`135.98 KB`** | **`815.9`** | **`22.7 min` (1 vid)** | **`48.3 min` (1 vid)** | **100% SHA-256 ✓** |
 
 ### 4.4 Real-Time In-Browser WebGPU v2-4K Decoder & Multimodal Gemma 4 E2B Support
@@ -183,7 +183,7 @@ To decode `v2-4K` streams natively inside Chromium without CPU bottlenecks, we i
 
 During real-world Windows 11 profiling on an NVIDIA GeForce GTX 1650 (Optimus, WDDM 2.x), we discovered an unexpected **8–9× foreground WebGPU regression**: while minimized Chrome decoded at 50–74 FPS (`ldpc = 139–144 ms`), restoring Chrome to the foreground caused a single monolithic 135 ms LDPC compute dispatch to stall at `1,092–1,291 ms` (`15.1 FPS`) after ~2.5 s due to WDDM/DWM 60 Hz compositor preemption. Splitting the monolithic dispatch into **7 short (`~16 ms`) chunked compute submissions** (512 codewords/chunk) and pausing decorative 60 Hz CSS `animate-pulse` dots during active decoding completely eliminated the foreground penalty, raising sustained foreground throughput from **15.1 FPS → 72–76 FPS** (`ldpc = 239 ms` visible vs `231 ms` minimized — **97.6% parity**, ~9.0 MB/s).
 
-Finally, upgrading the OPFS-intercepted runtime to **`@huggingface/transformers` v4.3.2** enabled full zero-server WebGPU execution of **Google Gemma 4 E2B Instruct (QAT)** (`onnx-community/gemma-4-E2B-it-qat-mobile-ONNX`, multimodal decoder + embeddings + vision + audio encoders: `2,483.32 MB → 2,072.37 MB` VS2Z, **946 Super-Blocks** in a single `47m 24s`, `8.61 GB` 4K video, `SB#0` bit-exact verified with `0` unconverged LDPC blocks and `0` RS errors).
+Finally, upgrading the OPFS-intercepted runtime to **`@huggingface/transformers` v4.3.2** enabled full zero-server WebGPU execution of **Google Gemma 4 E2B Instruct (QAT)** (`onnx-community/gemma-4-E2B-it-qat-mobile-ONNX`, multimodal decoder + embeddings + vision + audio encoders: `2,483.32 MB → 2,072.37 MB` VS2Z, **946 Super-Blocks** in a single `47m 24s`, `8.44 GB` CABAC 4K video live on X at `20.42 Mbps` HLS, verified bit-exact post-X-transcode with adaptive GPU LDPC iteration retry).
 
 ---
 
