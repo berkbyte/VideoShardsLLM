@@ -1587,7 +1587,7 @@ async function decodeV2ShardToOpfs(
         if (hlsDecoder.state !== "closed") hlsDecoder.close();
       }
 
-      if (isCoordinator && nextSbToWrite < totalSbsExpected && !decodeError) {
+      if (isCoordinator && !writerWorker && nextSbToWrite < totalSbsExpected && !decodeError) {
         await new Promise<void>((resolve) => {
           allSbsDoneResolve = resolve;
           if (nextSbToWrite >= totalSbsExpected) resolve();

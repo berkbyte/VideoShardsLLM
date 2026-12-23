@@ -2,7 +2,9 @@
 
 import {
   AutoModelForCausalLM,
+  AutoProcessor,
   AutoTokenizer,
+  Gemma4ForConditionalGeneration,
   TextStreamer,
   env,
 } from "@huggingface/transformers";
@@ -16,8 +18,12 @@ const originalFetch = self.fetch.bind(self);
 
 let activeManifest: XManifest | null = null;
 let activeManifestKey: string | null = null;
-let tokenizer: Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>> | null = null;
-let model: Awaited<ReturnType<typeof AutoModelForCausalLM.from_pretrained>> | null = null;
+let isGemma4Model = false;
+/* eslint-disable @typescript-eslint/no-explicit-any */
+let tokenizer: any = null;
+let processor: any = null;
+let model: any = null;
+/* eslint-enable @typescript-eslint/no-explicit-any */
 let activeDevice: "webgpu" | "wasm" = "webgpu";
 let opfsFilesServed = 0;
 
@@ -146,14 +152,21 @@ async function detectWebGpu(): Promise<{
 async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   activeManifest = manifest;
   activeManifestKey = manifestKey;
+  isGemma4Model = manifest.model_id.toLowerCase().includes("gemma-4");
+  tokenizer = null;
+  processor = null;
+  model = null;
   opfsFilesServed = 0;
 
   env.allowLocalModels = false;
   env.allowRemoteModels = true;
   env.useBrowserCache = false;
-  // Reduce WASM linear-memory pressure & force discrete GPU preference in ONNX Runtime WebGPU!
+  // Reduce WASM linear-memory pressure, load >25MiB ORT WASM engine from jsDelivr (Cloudflare Pages 25MiB limit),
+  // & force discrete GPU preference in ONNX Runtime WebGPU!
   if (env.backends?.onnx?.wasm) {
     env.backends.onnx.wasm.numThreads = 1;
+    env.backends.onnx.wasm.wasmPaths =
+      "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/";
   }
   const onnxBackend = env.backends?.onnx as Record<string, unknown> | undefined;
   if (onnxBackend) {
@@ -165,10 +178,17 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
   self.postMessage({
     type: "status",
     stage: "loading",
-    message: "Loading tokenizer from OPFS...",
+    message: isGemma4Model
+      ? "Loading Gemma 4 processor & tokenizer from OPFS..."
+      : "Loading tokenizer from OPFS...",
   });
 
-  tokenizer = await AutoTokenizer.from_pretrained(manifest.model_id);
+  if (isGemma4Model) {
+    processor = await AutoProcessor.from_pretrained(manifest.model_id);
+    tokenizer = processor.tokenizer;
+  } else {
+    tokenizer = await AutoTokenizer.from_pretrained(manifest.model_id);
+  }
 
   const gpuCheck = await detectWebGpu();
   let warning: string | undefined;
@@ -179,6 +199,32 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
     graphOptimizationLevel: "disabled" as const,
   };
 
+  const loadForDevice = async (dev: "webgpu" | "wasm") => {
+    if (isGemma4Model) {
+      const isQatMobile =
+        manifest.model_id.toLowerCase().includes("qat-mobile") || manifest.dtype === "q2f16";
+      const gemmaDtype = isQatMobile
+        ? {
+            embed_tokens: "q2f16",
+            audio_encoder: "q2f16",
+            vision_encoder: "fp16",
+            decoder_model_merged: "q2f16",
+          }
+        : manifest.dtype;
+      return Gemma4ForConditionalGeneration.from_pretrained(manifest.model_id, {
+        device: dev,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        dtype: gemmaDtype as any,
+        session_options: lowMemSessionOptions,
+      });
+    }
+    return AutoModelForCausalLM.from_pretrained(manifest.model_id, {
+      device: dev,
+      dtype: manifest.dtype as "q4f16" | "q4",
+      session_options: lowMemSessionOptions,
+    });
+  };
+
   if (gpuCheck.supported) {
     activeDevice = "webgpu";
     try {
@@ -187,11 +233,7 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
         stage: "loading",
         message: `Loading ${manifest.model_id} (${manifest.dtype}) onto WebGPU from OPFS...`,
       });
-      model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
-        device: "webgpu",
-        dtype: manifest.dtype as "q4f16" | "q4",
-        session_options: lowMemSessionOptions,
-      });
+      model = await loadForDevice("webgpu");
     } catch (err) {
       warning = `WebGPU initialization failed (${
         err instanceof Error ? err.message : String(err)
@@ -208,11 +250,7 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
       type: "warning",
       message: warning || "Falling back to WASM runtime...",
     });
-    model = await AutoModelForCausalLM.from_pretrained(manifest.model_id, {
-      device: "wasm",
-      dtype: manifest.dtype as "q4f16" | "q4",
-      session_options: lowMemSessionOptions,
-    });
+    model = await loadForDevice("wasm");
   }
 
   self.postMessage({
@@ -252,12 +290,23 @@ async function generateReply(messages: ChatMessage[], maxNewTokens = 256) {
     ...trimmedHistory,
   ];
 
-  // Apply chat template (disable Qwen3 verbose thinking if supported, or handle gracefully)
-  const inputs = tokenizer.apply_chat_template(promptMessages, {
-    add_generation_prompt: true,
-    return_dict: true,
-    enable_thinking: false,
-  } as Record<string, unknown>);
+  // Apply chat template (Gemma 4 uses AutoProcessor; Qwen3 uses AutoTokenizer)
+  let inputs: Record<string, unknown>;
+  if (isGemma4Model && processor) {
+    const prompt = processor.apply_chat_template(promptMessages, {
+      enable_thinking: false,
+      add_generation_prompt: true,
+    });
+    inputs = (await processor(prompt, undefined, undefined, {
+      add_special_tokens: false,
+    })) as Record<string, unknown>;
+  } else {
+    inputs = tokenizer.apply_chat_template(promptMessages, {
+      add_generation_prompt: true,
+      return_dict: true,
+      enable_thinking: false,
+    } as Record<string, unknown>) as Record<string, unknown>;
+  }
 
   let tokenCount = 0;
   let firstTokenTime = 0;
