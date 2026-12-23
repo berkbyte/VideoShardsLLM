@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 [![Creator](https://img.shields.io/badge/X-@besiktaspokemon-12141A?style=flat-square)](https://x.com/besiktaspokemon)
 
-**VideoShardsLLM** stores the complete 4-bit neural weights of billion-parameter LLMs (**`Qwen3-4B-Instruct-2507`** in **ONE single 52.8-minute 4K video** with `v2-4K`, or **`Qwen3-1.7B`** across 1080p shards with `v1`) inside standard H.264 MP4 videos on X, decodes them natively in the browser via hardware-accelerated **WebCodecs + WebGPU**, repairs & verifies every byte bit-for-bit into **OPFS**, and runs inference directly on the user's GPU via **WebGPU** — with **zero external model servers, zero installs, and zero runtime requests to Hugging Face**.
+**VideoShardsLLM** stores the complete quantized neural weights of billion-parameter LLMs (**`Qwen3-4B-Instruct-2507`** in **ONE single 52.8-minute 4K video**, **Google `Gemma 4 E2B Instruct (QAT)`** in **ONE single 47.4-minute 4K video** with `v2-4K`, or **`Qwen3-1.7B`** across 1080p shards with `v1`) inside standard H.264 MP4 videos on X, decodes them natively in the browser at **72–76 FPS** via hardware-accelerated **WebCodecs + chunked WebGPU WGSL QC-IRA-LDPC**, repairs & verifies every byte bit-for-bit into **OPFS**, and runs inference directly on the user's GPU via **WebGPU (`@huggingface/transformers` v4)** — with **zero external model servers, zero installs, and zero runtime requests to Hugging Face**.
 
 ---
 
@@ -79,7 +79,8 @@ cd web && npm install && npm run dev
 
 - **100% Bit-Exact Recovery** under aggressive `libx264 -pix_fmt yuv420p -crf 27 -maxrate 4500k -bufsize 9000k` re-compression (`0` failed frames, `0` RS errors on both `Qwen3-0.6B` and `Qwen3-1.7B`).
 - **Live CDN Verification:** All 28 `Qwen3-1.7B` 1080p MP4 shards (1.37 GB raw / 11.59 GB MP4) uploaded to `video.twimg.com` and verified post-transcode via frame-0 `shard_id` probing.
-- **Browser Throughput:** Up to **89 FPS** parallel WebCodecs decoding (3 workers + CRC-32 fast-path + 2×2 center-core Luma sampling), **Cached — Instant Boot** via OPFS, and **0 runtime requests to `huggingface.co`**.
+- **Real-Time WebGPU v2-4K Decoder (`72–76 FPS` Foreground):** Zero-copy `importExternalTexture` + 7×16 ms WDDM-friendly chunked SIMD16 QC-IRA-LDPC WGSL shaders + GPU RS syndrome verification + dedicated `opfs-writer.worker.ts` — eliminating 8–9× Windows foreground WebGPU throttling (`15.1 FPS → 72–76 FPS`, 97.6% parity with minimized throughput) and delivering **Cached — Instant Boot** via OPFS with **0 runtime requests to `huggingface.co`**.
+- **Multimodal Google Gemma 4 E2B Support:** Full `onnx-community/gemma-4-E2B-it-qat-mobile-ONNX` (`2.42 GiB → 2.02 GiB` VS2Z) encoded into **one single 47m 24s 4K video** (`946` Super-Blocks, `8.61 GB` upload MP4) and executed locally via `@huggingface/transformers` v4 (`Gemma4ForConditionalGeneration`).
 
 ---
 

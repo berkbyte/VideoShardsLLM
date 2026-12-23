@@ -1,0 +1,130 @@
+{
+  "v": 2,
+  "profile": "4k_z",
+  "model_id": "onnx-community/gemma-4-E2B-it-qat-mobile-ONNX",
+  "dtype": "q2f16",
+  "total_bytes": 2603949446,
+  "vs2z_bytes": 2173032305,
+  "vs2z_sha256": "c3afdc5176199b1a416c6133ad4615275ef47bf306d9fe056d9a0991e956dda9",
+  "codec": {
+    "w": 3840,
+    "h": 2160,
+    "b": 4,
+    "m": 8,
+    "fps": 6,
+    "warmup": 36,
+    "sb_frames": 18,
+    "ldpc_nb": 128,
+    "ldpc_kb": 88,
+    "ldpc_z": 64,
+    "rs": 10,
+    "stride": 1549949,
+    "vs2z_block": 262144
+  },
+  "files": [
+    {
+      "p": "chat_template.jinja",
+      "o": 0,
+      "s": 17336,
+      "h": "2f1b4d75d067bae3fe44e676721c7f077d243bc007156cb9c2f8b5836613d082"
+    },
+    {
+      "p": "config.json",
+      "o": 17336,
+      "s": 6673,
+      "h": "2387efbdf9d703a03f5e18f5de054eaff7956bb9dbce392bc576e38974f93654"
+    },
+    {
+      "p": "generation_config.json",
+      "o": 24009,
+      "s": 209,
+      "h": "fb53f4c64e58896a63472e8eb304397db4a39453e1da0f5d57625ec5a8c1050e"
+    },
+    {
+      "p": "onnx/audio_encoder_q2f16.onnx",
+      "o": 24218,
+      "s": 327391,
+      "h": "395be1a42f34aa1c5b34244ba93cc24ffb38bd1ebed7777e484d930d39e3c88c"
+    },
+    {
+      "p": "onnx/audio_encoder_q2f16.onnx_data",
+      "o": 351609,
+      "s": 91930880,
+      "h": "91c885319088f5721fd596c7f6f3f247f08b3a1e87896f59fe98c5683b29a18c"
+    },
+    {
+      "p": "onnx/decoder_model_merged_q2f16.onnx",
+      "o": 92282489,
+      "s": 807184,
+      "h": "c0e72ee12b6715bc968621a09ee695e232f6e5f1190f4fae6d02ba2c5319ddee"
+    },
+    {
+      "p": "onnx/decoder_model_merged_q2f16.onnx_data",
+      "o": 93089673,
+      "s": 994621440,
+      "h": "9b9e8d541335ccdd0226c697882a84a1cb77ac2726ce097e5847589b1e632bcc"
+    },
+    {
+      "p": "onnx/embed_tokens_q2f16.onnx",
+      "o": 1087711113,
+      "s": 5491,
+      "h": "ee1b97a04187ba19a23a8ca1761bcd5f241e37ef9ed29ccedb4c1f15e54ec114"
+    },
+    {
+      "p": "onnx/embed_tokens_q2f16.onnx_data",
+      "o": 1087716604,
+      "s": 1296564224,
+      "h": "a4e548ba02cabd151b9aea983c0338d8ce80b34b00a02a17a3fff50509f03076"
+    },
+    {
+      "p": "onnx/vision_encoder_fp16.onnx",
+      "o": 2384280828,
+      "s": 222019,
+      "h": "b01c3caf8d96ddba12117faad125819fecde3e4599b53f64fb8eeee8c914a226"
+    },
+    {
+      "p": "onnx/vision_encoder_fp16.onnx_data",
+      "o": 2384502847,
+      "s": 187272896,
+      "h": "31e3f184f775af2974e48f06fb01bbc1803aebbb723cb54c06cb0e9f293a2c7e"
+    },
+    {
+      "p": "preprocessor_config.json",
+      "o": 2571775743,
+      "s": 511,
+      "h": "ea2ae257e901064abdd98dceb19f2b0da06af600bed15e0f99f5c85c37ee9d78"
+    },
+    {
+      "p": "processor_config.json",
+      "o": 2571776254,
+      "s": 1689,
+      "h": "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c"
+    },
+    {
+      "p": "tokenizer.json",
+      "o": 2571777943,
+      "s": 32169626,
+      "h": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+    },
+    {
+      "p": "tokenizer_config.json",
+      "o": 2603947569,
+      "s": 1877,
+      "h": "7df7e062c54d160443fd723987cd885a55e869d3048e2c1b563a3a965c903f95"
+    }
+  ],
+  "shards": [
+    {
+      "id": 0,
+      "offset": 0,
+      "size": 2173032305,
+      "sha256": "c3afdc5176199b1a416c6133ad4615275ef47bf306d9fe056d9a0991e956dda9",
+      "superblocks": 946,
+      "frames": 17064,
+      "duration_min": 47.4,
+      "video": "gemma4_e2b_4k_upload.mp4",
+      "url": "https://video.twimg.com/amplify_video/2135845061556383744/pl/avc1/3840x2160/eu1TiAJ2KN0k5dry.m3u8",
+      "preview_url": "https://video.twimg.com/amplify_video/2135845061556383744/vid/avc1/1920x1080/xXuKEwtGYZu98fQ_.mp4?tag=29"
+    }
+  ]
+}

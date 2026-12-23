@@ -129,7 +129,13 @@ def _encode_superblock_worker(args: Tuple[int, bytes]) -> Tuple[int, List[bytes]
     return sb_idx, frames_yuv
 
 
-def pack_model_to_vs2z(model_dir: Path, out_vs2z: Path, model_id: str, dtype: str = "q4f16") -> Dict:
+def pack_model_to_vs2z(
+    model_dir: Path,
+    out_vs2z: Path,
+    model_id: str,
+    dtype: str = "q4f16",
+    video_name: str = "qwen3_4b_4k.mp4",
+) -> Dict:
     """Concatenate all model files in deterministic order and compress into streaming VS2Z."""
     files = sorted(
         [
@@ -230,7 +236,7 @@ def pack_model_to_vs2z(model_dir: Path, out_vs2z: Path, model_id: str, dtype: st
                 "superblocks": n_sbs,
                 "frames": total_frames,
                 "duration_min": round(dur_min, 2),
-                "video": "qwen3_4b_4k.mp4",
+                "video": video_name,
                 "url": "",
             }
         ],
@@ -249,7 +255,8 @@ def encode_vs2z_to_4k_mp4(vs2z_path: Path, out_mp4: Path, workers: int = 4) -> N
             ff, "-y", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{V2_WIDTH}x{V2_HEIGHT}",
             "-r", str(V2_FPS), "-i", "pipe:0",
-            "-c:v", "libx264", "-profile:v", "high", "-preset", "superfast", "-crf", "19",
+            "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast",
+            "-crf", "21", "-maxrate", "26000k", "-bufsize", "52000k",
             "-pix_fmt", "yuv420p", "-color_range", "tv", "-g", str(V2_FPS), "-bf", "0",
             "-movflags", "+faststart",
             str(out_mp4),
@@ -444,6 +451,8 @@ def main() -> None:
     ap.add_argument("--model-dir", type=Path, default=Path("encoder/models/onnx-community__Qwen3-4B-Instruct-2507-ONNX"))
     ap.add_argument("--model-id", type=str, default="onnx-community/Qwen3-4B-Instruct-2507-ONNX")
     ap.add_argument("--out-dir", type=Path, default=Path("encoder/output/qwen3_4b_v2"))
+    ap.add_argument("--video-name", type=str, default="qwen3_4b_4k.mp4")
+    ap.add_argument("--dtype", type=str, default="q4f16")
     ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
 
@@ -451,9 +460,9 @@ def main() -> None:
         run_self_test()
     elif args.encode_full:
         out_vs2z = args.out_dir / "payload.vs2z"
-        manifest = pack_model_to_vs2z(args.model_dir, out_vs2z, args.model_id)
+        manifest = pack_model_to_vs2z(args.model_dir, out_vs2z, args.model_id, dtype=args.dtype, video_name=args.video_name)
         (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        encode_vs2z_to_4k_mp4(out_vs2z, args.out_dir / "qwen3_4b_4k.mp4", workers=args.workers)
+        encode_vs2z_to_4k_mp4(out_vs2z, args.out_dir / args.video_name, workers=args.workers)
     else:
         ap.print_help()
 

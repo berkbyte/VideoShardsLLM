@@ -838,57 +838,81 @@ async function decodeV2ShardToOpfs(
   ): Promise<void> => {
     const tLdpc0 = performance.now();
     let ldpcMs = 0;
-    // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
-    if (gpuV2) {
-      const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, 12, slot);
-      ldpcMs = gTim.ldpcMs;
-      lastLdpcMs = ldpcMs;
-    } else if (qc && sbLlrs && cwLlr) {
-      rsHasErr.fill(1);
-      for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
-        const baseI = cwIdx * V2_LDPC_N;
-        for (let b = 0; b < V2_LDPC_N; b++) {
-          const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
-          cwLlr[b] = sbLlrs[idx];
-        }
-        const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, 20, 0.75);
-        ldpcFailed[cwIdx] = ok ? 0 : 1;
-      }
-      ldpcMs = performance.now() - tLdpc0;
-    }
-    const tLdpc1 = performance.now();
-
-    // 2) Outer Syndrome-Guided Erasure RS(255, 245) — GPU already verified 0-syndrome codewords!
     const sbOut = new Uint8Array(V2_SB_CAP_BYTES);
-    let outPos = 0;
+    const iterSchedule = gpuV2 ? [12, 35, 64] : [20, 45];
     let rsRepairedCount = 0;
-    for (let i = 0; i < V2_N_RS_PER_SB; i++) {
-      if (gpuV2 && rsHasErr[i] === 0) {
-        for (let sym = 0; sym < V2_RS_K; sym++) {
-          sbOut[outPos + sym] = infoBytes[sym * V2_N_RS_PER_SB + i];
+    let rsCpuMs = 0;
+    let decodedOk = false;
+    let lastFailCw = -1;
+
+    for (let attempt = 0; attempt < iterSchedule.length; attempt++) {
+      const iterLimit = iterSchedule[attempt];
+      const tAttemptLdpc0 = performance.now();
+      // 1) Deinterleave algebraic coprime stride + decode 3,397 QC-IRA-LDPC codewords (WebGPU or CPU fallback)
+      if (gpuV2) {
+        const gTim = await gpuV2.decodeSuperBlockLdpc(infoBytes, ldpcFailed, rsHasErr, iterLimit, slot);
+        ldpcMs += gTim.ldpcMs;
+        lastLdpcMs = ldpcMs;
+      } else if (qc && sbLlrs && cwLlr) {
+        rsHasErr.fill(1);
+        for (let cwIdx = 0; cwIdx < V2_N_LDPC_PER_SB; cwIdx++) {
+          const baseI = cwIdx * V2_LDPC_N;
+          for (let b = 0; b < V2_LDPC_N; b++) {
+            const idx = ((baseI + b) * stride) % V2_SB_RAW_BITS;
+            cwLlr[b] = sbLlrs[idx];
+          }
+          const ok = qc.decodeOne(cwLlr, infoBytes, cwIdx * kBytes, iterLimit, 0.75);
+          ldpcFailed[cwIdx] = ok ? 0 : 1;
         }
+        ldpcMs += performance.now() - tAttemptLdpc0;
+      }
+      const tAttemptRs0 = performance.now();
+
+      // 2) Outer Syndrome-Guided Erasure RS(255, 245) — GPU already verified 0-syndrome codewords!
+      let outPos = 0;
+      let attemptRepaired = 0;
+      let attemptCorrected = 0;
+      let attemptOk = true;
+      for (let i = 0; i < V2_N_RS_PER_SB; i++) {
+        if (gpuV2 && rsHasErr[i] === 0) {
+          for (let sym = 0; sym < V2_RS_K; sym++) {
+            sbOut[outPos + sym] = infoBytes[sym * V2_N_RS_PER_SB + i];
+          }
+          outPos += V2_RS_K;
+          continue;
+        }
+        attemptRepaired++;
+        const erasePos: number[] = [];
+        for (let sym = 0; sym < V2_RS_NSIZE; sym++) {
+          const flatPos = sym * V2_N_RS_PER_SB + i;
+          rsCw[sym] = infoBytes[flatPos];
+          if (ldpcFailed[Math.floor(flatPos / kBytes)] !== 0) {
+            erasePos.push(sym);
+          }
+        }
+        const nErr = rsDecodeWithErasures(rsCw, rsNsym, erasePos);
+        if (nErr < 0) {
+          lastFailCw = i;
+          attemptOk = false;
+          break;
+        }
+        attemptCorrected += nErr;
+        sbOut.set(rsCw.subarray(0, V2_RS_K), outPos);
         outPos += V2_RS_K;
-        continue;
       }
-      rsRepairedCount++;
-      const erasePos: number[] = [];
-      for (let sym = 0; sym < V2_RS_NSIZE; sym++) {
-        const flatPos = sym * V2_N_RS_PER_SB + i;
-        rsCw[sym] = infoBytes[flatPos];
-        if (ldpcFailed[Math.floor(flatPos / kBytes)] !== 0) {
-          erasePos.push(sym);
-        }
+      rsCpuMs += performance.now() - tAttemptRs0;
+
+      if (attemptOk) {
+        rsRepairedCount = attemptRepaired;
+        totalRsCorrected += attemptCorrected;
+        decodedOk = true;
+        break;
       }
-      const nErr = rsDecodeWithErasures(rsCw, rsNsym, erasePos);
-      if (nErr < 0) {
-        throw new Error(`v2-4K RS decode failed at super-block ${sbIdxForBlock}, codeword ${i}`);
-      }
-      totalRsCorrected += nErr;
-      sbOut.set(rsCw.subarray(0, V2_RS_K), outPos);
-      outPos += V2_RS_K;
     }
-    const tRs1 = performance.now();
-    const rsCpuMs = tRs1 - tLdpc1;
+
+    if (!decodedOk) {
+      throw new Error(`v2-4K RS decode failed at super-block ${sbIdxForBlock}, codeword ${lastFailCw}`);
+    }
 
     // 3) Hand off decoded Super-Block to dedicated OPFS/VS2Z writer worker (zero-copy transfer, bounded queue)
     if (isCoordinator && writerWorker) {

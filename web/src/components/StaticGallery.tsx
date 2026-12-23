@@ -5,7 +5,7 @@ import { XMarkIcon } from "@/components/ArtVectors";
 import type { XManifest } from "@/lib/types";
 
 interface ExhibitItem {
-  id: "v2" | "prod";
+  id: "v2" | "gemma4" | "prod";
   exhibitNo: string;
   title: string;
   subtitle: string;
@@ -39,8 +39,28 @@ const EXHIBITS: ExhibitItem[] = [
       "Every 3-second HLS fMP4 segment (.m4s) carries 18 frames = 1 independent 2.30 MB Super-Block verified bit-exact against SHA-256.",
   },
   {
+    id: "gemma4",
+    exhibitNo: "EXHIBIT 02 · v2-4K · Google",
+    title: "Gemma 4 E2B Instruct (Single 4K X Video)",
+    subtitle: "Google's Latest Multimodal Gemma 4 E2B (QAT) Encoded Inside One 47-Minute 4K H.264 Stream",
+    tweetUrl: "https://x.com/besiktaspokemon/status/2135858378761273791",
+    handle: "@besiktaspokemon",
+    manifestUrl: "/gemma4/manifest.json",
+    previewGif: "/previews/gemma4-4k.jpg",
+    specs: [
+      { label: "Resolution", value: "3840×2160 @ 6 fps" },
+      { label: "Modulation", value: "4×4 Gray PAM-8" },
+      { label: "FEC", value: "Z=64 QC-IRA-LDPC + RS(255,245)" },
+      { label: "Video Count", value: "1 Single Video (47m 24s)" },
+      { label: "Model Size", value: "2.42 GiB → 2.02 GiB (VS2Z)" },
+      { label: "Runtime", value: "Transformers.js v4 · WebGPU" },
+    ],
+    notes:
+      "Full Google DeepMind Gemma 4 E2B Instruct QAT ONNX weights (decoder + embeddings + vision + audio encoders) recovered bit-exact into OPFS.",
+  },
+  {
     id: "prod",
-    exhibitNo: "EXHIBIT 02 · v1-1080p",
+    exhibitNo: "EXHIBIT 03 · v1-1080p",
     title: "Qwen3-1.7B (28 × 1080p X Video Replies)",
     subtitle: "The First LLM Hosted Entirely Across an X Video Thread",
     tweetUrl: "https://x.com/besiktaspokemon/status/2134327925553971459",

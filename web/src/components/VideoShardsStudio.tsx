@@ -58,7 +58,7 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     specLine: "Google Gemma 4 E2B QAT · q2f16 · 1 Single 4K X Video · Multimodal",
     vramLabel: "~2.9 GB VRAM",
     manifestUrl: "/gemma4/manifest.json",
-    defaultTweetUrl: "https://x.com/besiktaspokemon",
+    defaultTweetUrl: "https://x.com/besiktaspokemon/status/2135858378761273791",
     tweetHandle: "@besiktaspokemon",
     tweetSummary:
       "Google's latest Gemma 4 E2B Instruct (QAT) stored losslessly inside ONE 4K X video and decoded live onto WebGPU via Transformers.js v4.",
