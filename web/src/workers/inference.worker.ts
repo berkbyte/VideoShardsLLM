@@ -64,11 +64,53 @@ self.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
       const contentType = relPath.endsWith(".json")
         ? "application/json"
         : "application/octet-stream";
+
+      const method = (init?.method || "GET").toUpperCase();
+      if (method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(blob.size),
+            "Accept-Ranges": "bytes",
+            "X-Served-From": "OPFS",
+          },
+        });
+      }
+
+      const rangeHeader =
+        init?.headers instanceof Headers
+          ? init.headers.get("range")
+          : Array.isArray(init?.headers)
+          ? init.headers.find(([k]) => k.toLowerCase() === "range")?.[1]
+          : init?.headers && typeof init.headers === "object"
+          ? (init.headers as Record<string, string>).range ||
+            (init.headers as Record<string, string>).Range
+          : null;
+
+      if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+        const [startStr, endStr] = rangeHeader.slice(6).split("-");
+        const start = startStr ? parseInt(startStr, 10) : 0;
+        const end = endStr ? Math.min(blob.size - 1, parseInt(endStr, 10)) : blob.size - 1;
+        const sliced = blob.slice(start, end + 1);
+        return new Response(sliced, {
+          status: 206,
+          headers: {
+            "Content-Type": contentType,
+            "Content-Length": String(sliced.size),
+            "Content-Range": `bytes ${start}-${end}/${blob.size}`,
+            "Accept-Ranges": "bytes",
+            "X-Served-From": "OPFS",
+          },
+        });
+      }
+
       return new Response(blob, {
         status: 200,
         headers: {
           "Content-Type": contentType,
           "Content-Length": String(blob.size),
+          "Accept-Ranges": "bytes",
           "X-Served-From": "OPFS",
         },
       });
@@ -199,6 +241,41 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
     graphOptimizationLevel: "disabled" as const,
   };
 
+  const fileLoadedMap = new Map<string, { loaded: number; total: number }>();
+  let lastLoadProgMs = 0;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const progressCallback = (info: any) => {
+    if (!info) return;
+    const file = String(info.file || "");
+    if (typeof info.loaded === "number" && typeof info.total === "number" && info.total > 0) {
+      fileLoadedMap.set(file || "weights", { loaded: info.loaded, total: info.total });
+    } else if (info.status === "done" && file) {
+      const prev = fileLoadedMap.get(file);
+      if (prev) fileLoadedMap.set(file, { loaded: prev.total, total: prev.total });
+    }
+    const now = performance.now();
+    if (now - lastLoadProgMs < 150 && info.status !== "done" && info.status !== "ready") {
+      return;
+    }
+    lastLoadProgMs = now;
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const v of fileLoadedMap.values()) {
+      sumLoaded += v.loaded;
+      sumTotal += v.total;
+    }
+    const denom = Math.max(sumTotal, manifest.total_bytes || 1);
+    const pct = Math.min(99, Math.round((sumLoaded / denom) * 100));
+    self.postMessage({
+      type: "load_progress",
+      file: file.split("/").pop() || file,
+      status: String(info.status || "progress"),
+      loadedBytes: sumLoaded,
+      totalBytes: denom,
+      pct,
+    });
+  };
+
   const loadForDevice = async (dev: "webgpu" | "wasm") => {
     if (isGemma4Model) {
       const isQatMobile =
@@ -216,12 +293,14 @@ async function loadModelFromOpfs(manifest: XManifest, manifestKey: string) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         dtype: gemmaDtype as any,
         session_options: lowMemSessionOptions,
+        progress_callback: progressCallback,
       });
     }
     return AutoModelForCausalLM.from_pretrained(manifest.model_id, {
       device: dev,
       dtype: manifest.dtype as "q4f16" | "q4",
       session_options: lowMemSessionOptions,
+      progress_callback: progressCallback,
     });
   };
 

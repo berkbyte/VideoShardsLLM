@@ -22,7 +22,7 @@ function nowEpochMs(): number {
 type AppPhase = "idle" | "fetching_manifest" | "decoding" | "loading_model" | "ready" | "error";
 
 interface ModelCatalogItem {
-  id: "v2" | "prod";
+  id: "v2" | "gemma4" | "prod";
   name: string;
   badge: string;
   codecLabel: string;
@@ -51,6 +51,20 @@ const MODEL_CATALOG: ModelCatalogItem[] = [
     previewGif: "/previews/v2-4k.jpg",
   },
   {
+    id: "gemma4",
+    name: "Gemma 4 E2B Instruct",
+    badge: "v2 · 4K · Google",
+    codecLabel: "4K 4×4 PAM-8 + Z=64 QC-IRA-LDPC + VS2Z",
+    specLine: "Google Gemma 4 E2B QAT · q2f16 · 1 Single 4K X Video · Multimodal",
+    vramLabel: "~2.9 GB VRAM",
+    manifestUrl: "/gemma4/manifest.json",
+    defaultTweetUrl: "https://x.com/besiktaspokemon",
+    tweetHandle: "@besiktaspokemon",
+    tweetSummary:
+      "Google's latest Gemma 4 E2B Instruct (QAT) stored losslessly inside ONE 4K X video and decoded live onto WebGPU via Transformers.js v4.",
+    previewGif: "/previews/gemma4-4k.jpg",
+  },
+  {
     id: "prod",
     name: "Qwen3-1.7B",
     badge: "v1 · 1080p · Live",
@@ -73,7 +87,7 @@ const STARTER_PROMPTS = [
 ];
 
 export function VideoShardsStudio() {
-  const [selectedId, setSelectedId] = useState<"v2" | "prod">("prod");
+  const [selectedId, setSelectedId] = useState<"v2" | "gemma4" | "prod">("prod");
   const [catalogManifests, setCatalogManifests] = useState<Record<string, XManifest | null>>({});
 
   const [phase, setPhase] = useState<AppPhase>("idle");
@@ -99,6 +113,8 @@ export function VideoShardsStudio() {
   const [gpuName, setGpuName] = useState<string | null>(null);
   const [isIntegratedGpu, setIsIntegratedGpu] = useState(false);
   const [opfsFilesServed, setOpfsFilesServed] = useState(0);
+  const [modelLoadPct, setModelLoadPct] = useState(0);
+  const [modelLoadLabel, setModelLoadLabel] = useState<string>("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
@@ -252,7 +268,7 @@ export function VideoShardsStudio() {
     inferenceWorkerRef.current = null;
   }, []);
 
-  const handleSelectModel = (id: "v2" | "prod") => {
+  const handleSelectModel = (id: "v2" | "gemma4" | "prod") => {
     if (id === selectedId) return;
     stopWorkers();
     setSelectedId(id);
@@ -480,6 +496,8 @@ export function VideoShardsStudio() {
       decoderWorkersRef.current = [];
 
       setPhase("loading_model");
+      setModelLoadPct(0);
+      setModelLoadLabel("Initializing ONNX Runtime WebGPU...");
       setStatusText(`Loading ${m.model_id} onto your WebGPU from OPFS...`);
 
       const infWorker = new Worker(
@@ -492,6 +510,16 @@ export function VideoShardsStudio() {
         const d = ev.data;
         if (d.type === "status") {
           setStatusText(d.message);
+        } else if (d.type === "load_progress") {
+          const pct = typeof d.pct === "number" ? d.pct : 0;
+          setModelLoadPct(pct);
+          const loadedMb = ((d.loadedBytes || 0) / (1024 * 1024)).toFixed(0);
+          const totalMb = ((d.totalBytes || 0) / (1024 * 1024)).toFixed(0);
+          setModelLoadLabel(
+            pct >= 99
+              ? "Compiling WebGPU shaders & allocating GPU buffers..."
+              : `Reading ${d.file || "weights"} from OPFS (${loadedMb} / ${totalMb} MB)...`
+          );
         } else if (d.type === "warning") {
           setWarningMsg(d.message);
         } else if (d.type === "ready") {
@@ -869,6 +897,25 @@ export function VideoShardsStudio() {
                     style={{ width: `${Math.max(4, progressPct)}%` }}
                   />
                 </div>
+
+                {phase === "loading_model" && (
+                  <div className="mt-3.5 rounded-xl border border-[#7C3AED]/25 bg-white p-3">
+                    <div className="flex items-center justify-between text-[11px] font-semibold">
+                      <span className="text-[#7C3AED] truncate pr-2">
+                        2. {modelLoadLabel || "Loading weights from OPFS → WebGPU..."}
+                      </span>
+                      <span className="font-mono text-[#14171F] shrink-0">
+                        {modelLoadPct}%
+                      </span>
+                    </div>
+                    <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[#EDE9FE]">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-[#7C3AED] to-[#2563EB]"
+                        style={{ width: `${Math.max(4, modelLoadPct)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
                   <div className="rounded-lg bg-white border border-[#E5E0D5] p-2.5">
