@@ -60,6 +60,19 @@ const EXHIBITS: ExhibitItem[] = [
   },
 ];
 
+function unwrapDirectVideoUrl(rawUrl: string): string {
+  try {
+    if (rawUrl.startsWith("/proxy?")) {
+      const params = new URLSearchParams(rawUrl.slice("/proxy?".length));
+      const inner = params.get("url");
+      if (inner) return inner;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return rawUrl;
+}
+
 export function StaticGallery() {
   const [manifests, setManifests] = useState<Record<string, XManifest | null>>({});
   const [activeVideoKey, setActiveVideoKey] = useState<string | null>(null);
@@ -247,7 +260,7 @@ export function StaticGallery() {
                 {shards.map((shard, idx) => {
                   const vKey = `${ex.id}-${shard.id}`;
                   const isPlaying = activeVideoKey === vKey;
-                  const playableUrl = shard.preview_url || shard.url;
+                  const playableUrl = unwrapDirectVideoUrl(shard.preview_url || shard.url);
                   return (
                     <div
                       key={vKey}
