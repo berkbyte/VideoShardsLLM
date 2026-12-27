@@ -6,7 +6,7 @@ import { SiteHeader } from "@/components/SiteHeader";
 import type { XManifest } from "@/lib/types";
 
 interface ExhibitItem {
-  id: "v2" | "gemma4" | "prod";
+  id: "deepseek" | "v2" | "gemma4" | "prod";
   exhibitNo: string;
   title: string;
   subtitle: string;
@@ -20,8 +20,28 @@ interface ExhibitItem {
 
 const EXHIBITS: ExhibitItem[] = [
   {
+    id: "deepseek",
+    exhibitNo: "EXHIBIT 01 · v2-4K · DeepSeek",
+    title: "DeepSeek-R1-Distill-Qwen-1.5B (Single 4K X Video)",
+    subtitle: "Community-Voted Reasoning LLM (<think>) Encoded Inside One 24-Minute 4K H.264 Stream",
+    tweetUrl: "https://x.com/besiktaspokemon/status/2137033076475666612",
+    handle: "@besiktaspokemon",
+    manifestUrl: "/deepseek/manifest.json",
+    previewGif: "/previews/deepseek-4k.jpg",
+    specs: [
+      { label: "Resolution", value: "3840×2160 @ 6 fps" },
+      { label: "Modulation", value: "4×4 Gray PAM-8" },
+      { label: "FEC", value: "Z=64 QC-IRA-LDPC + RS(255,245)" },
+      { label: "Video Count", value: "1 Single Video (24m 39s)" },
+      { label: "Model Size", value: "1.28 GiB → 1.05 GiB (VS2Z)" },
+      { label: "Live Bitrate", value: "20.44 Mbps HLS fMP4" },
+    ],
+    notes:
+      "Community-voted reasoning model: 491 independent 2.30 MB Super-Blocks (8,874 frames) decoded bit-exact into OPFS and executed locally on WebGPU.",
+  },
+  {
     id: "v2",
-    exhibitNo: "EXHIBIT 01 · v2-4K",
+    exhibitNo: "EXHIBIT 02 · v2-4K",
     title: "Qwen3-4B-Instruct (Single 4K X Video)",
     subtitle: "4-Billion-Parameter LLM Encoded Inside One 52-Minute 4K H.264 Stream",
     tweetUrl: "https://x.com/besiktaspokemon/status/2135162400349262301",
@@ -41,7 +61,7 @@ const EXHIBITS: ExhibitItem[] = [
   },
   {
     id: "gemma4",
-    exhibitNo: "EXHIBIT 02 · v2-4K · Google",
+    exhibitNo: "EXHIBIT 03 · v2-4K · Google",
     title: "Gemma 4 E2B Instruct (Single 4K X Video)",
     subtitle: "Google's Latest Multimodal Gemma 4 E2B (QAT) Encoded Inside One 47-Minute 4K H.264 Stream",
     tweetUrl: "https://x.com/besiktaspokemon/status/2135858378761273791",
@@ -61,7 +81,7 @@ const EXHIBITS: ExhibitItem[] = [
   },
   {
     id: "prod",
-    exhibitNo: "EXHIBIT 03 · v1-1080p",
+    exhibitNo: "EXHIBIT 04 · v1-1080p",
     title: "Qwen3-1.7B (28 × 1080p X Video Replies)",
     subtitle: "The First LLM Hosted Entirely Across an X Video Thread",
     tweetUrl: "https://x.com/besiktaspokemon/status/2134327925553971459",

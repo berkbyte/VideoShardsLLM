@@ -1,7 +1,6 @@
 "use client";
 
 import React from "react";
-import { XMarkIcon } from "@/components/ArtVectors";
 
 interface SiteHeaderProps {
   activeTab: "studio" | "how-it-works" | "gallery";
@@ -17,9 +16,11 @@ export function SiteHeader({ activeTab }: SiteHeaderProps) {
     <header className="sticky top-0 z-30 border-b border-[#E5E0D5] bg-[#FAF8F4]">
       <div className="mx-auto flex min-h-14 max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6">
         <a href="/" className="flex items-center gap-2.5 group">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#14171F] text-white group-hover:bg-[#2563EB] transition">
-            <XMarkIcon className="h-4 w-4" />
-          </div>
+          <img
+            src="/logo.jpg"
+            alt="VideoShardsLLM"
+            className="h-9 w-9 rounded-lg object-cover border border-[#14171F]/15 shadow-xs group-hover:ring-2 group-hover:ring-[#2563EB]/40 transition"
+          />
           <div className="flex items-baseline gap-2">
             <span className="font-bold tracking-tight text-base text-[#14171F]">
               VideoShardsLLM

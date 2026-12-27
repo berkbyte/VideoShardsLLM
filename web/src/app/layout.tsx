@@ -39,6 +39,10 @@ export const metadata: Metadata = {
   description:
     "No app install, no external model server. Google Gemma 4 E2B (multimodal), Qwen3-4B-Instruct, and Qwen3-1.7B stream directly from X videos via WebCodecs + WebGPU right in your browser.",
   referrer: "no-referrer",
+  icons: {
+    icon: "/logo.jpg",
+    apple: "/logo.jpg",
+  },
 };
 
 export default function RootLayout({

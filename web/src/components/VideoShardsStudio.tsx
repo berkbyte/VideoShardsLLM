@@ -23,7 +23,7 @@ function nowEpochMs(): number {
   return performance.timeOrigin + performance.now();
 }
 
-type ModelId = "v2" | "gemma4" | "prod";
+type ModelId = "deepseek" | "v2" | "gemma4" | "prod";
 type AppPhase = "idle" | "fetching_manifest" | "decoding" | "loading_model" | "ready" | "error";
 
 interface ModelCatalogItem {
@@ -108,6 +108,28 @@ function createInitialSession(): ModelSession {
 
 const MODEL_CATALOG: ModelCatalogItem[] = [
   {
+    id: "deepseek",
+    name: "DeepSeek-R1-Distill-1.5B",
+    formatBadge: "v2 · 4K · 1 Video",
+    modalityBadge: "DeepSeek · Reasoning",
+    supportsVision: false,
+    supportsAudio: false,
+    codecLabel: "4K 4×4 PAM-8 + Z=64 QC-IRA-LDPC + VS2Z",
+    specLine: "1.28 GiB · q4f16 · 1 Single 24m 4K X Video · 8,874 frames",
+    vramLabel: "~1.8 GB VRAM",
+    manifestUrl: "/deepseek/manifest.json",
+    defaultTweetUrl: "https://x.com/besiktaspokemon/status/2137033076475666612",
+    tweetHandle: "@besiktaspokemon",
+    tweetSummary:
+      "Community-voted DeepSeek-R1-Distill-Qwen-1.5B reasoning model (<think> chain-of-thought) stored losslessly inside ONE 24-minute 4K X video and executed locally on WebGPU.",
+    previewGif: "/previews/deepseek-4k.jpg",
+    starterPrompts: [
+      "Solve step-by-step: If 3x + 7 = 28, what is x^2 - 4?",
+      "How are your weights streamed out of an X video?",
+      "Write a fast Python function to check if a number is prime.",
+    ],
+  },
+  {
     id: "gemma4",
     name: "Gemma 4 E2B Instruct",
     formatBadge: "v2 · 4K · 1 Video",
@@ -191,6 +213,7 @@ export function VideoShardsStudio() {
 
   // Persistent per-model sessions — switching models NEVER kills or resets a running decode/load/chat!
   const [sessions, setSessions] = useState<Record<ModelId, ModelSession>>(() => ({
+    deepseek: createInitialSession(),
     gemma4: createInitialSession(),
     v2: createInitialSession(),
     prod: createInitialSession(),
@@ -684,6 +707,7 @@ export function VideoShardsStudio() {
     stopAllWorkers();
     await clearAllOpfsCache();
     setSessions({
+      deepseek: { ...createInitialSession(), statusText: "OPFS browser cache cleared." },
       gemma4: { ...createInitialSession(), statusText: "OPFS browser cache cleared." },
       v2: { ...createInitialSession(), statusText: "OPFS browser cache cleared." },
       prod: { ...createInitialSession(), statusText: "OPFS browser cache cleared." },

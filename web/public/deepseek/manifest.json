@@ -1,0 +1,76 @@
+{
+  "v": 2,
+  "profile": "4k_z",
+  "model_id": "onnx-community/DeepSeek-R1-Distill-Qwen-1.5B-ONNX",
+  "dtype": "q4f16",
+  "total_bytes": 1378523330,
+  "vs2z_bytes": 1127085245,
+  "vs2z_sha256": "aea1e415692389acd851ee6c0bd25569edc26b918d77738bd36aae07c5fe1d45",
+  "codec": {
+    "w": 3840,
+    "h": 2160,
+    "b": 4,
+    "m": 8,
+    "fps": 6,
+    "warmup": 36,
+    "sb_frames": 18,
+    "ldpc_nb": 128,
+    "ldpc_kb": 88,
+    "ldpc_z": 64,
+    "rs": 10,
+    "stride": 1549949,
+    "vs2z_block": 262144
+  },
+  "files": [
+    {
+      "p": "config.json",
+      "o": 0,
+      "s": 1000,
+      "h": "6921c4b2446d1eb03fbdbe3edcf7331806682bbb95ea5ec61f60b68974599739"
+    },
+    {
+      "p": "generation_config.json",
+      "o": 1000,
+      "s": 132,
+      "h": "6b7eff7f36effbd0abff8c00bcc907b0a6f0f718263b93bb76fd63e4781fb06d"
+    },
+    {
+      "p": "onnx/model_q4f16.onnx",
+      "o": 1132,
+      "s": 1369397579,
+      "h": "db35d720beb08c4cddc820af4d51c903d953afa12dc5fa084ed2467999875953"
+    },
+    {
+      "p": "special_tokens_map.json",
+      "o": 1369398711,
+      "s": 485,
+      "h": "59cda48bbe8bab9d61ffb410e6e3c07b6d98bff73cee7c88ff8b51f95f21ab1c"
+    },
+    {
+      "p": "tokenizer.json",
+      "o": 1369399196,
+      "s": 9117072,
+      "h": "0d7259f8a225ceaa421baf5ae0687e0e4a4239b86a6d1838aba50e2470d99341"
+    },
+    {
+      "p": "tokenizer_config.json",
+      "o": 1378516268,
+      "s": 7062,
+      "h": "ad695e83df533dbf830bdb48b540bf2d1556e01e7500585fb7aef741ce3f0c2b"
+    }
+  ],
+  "shards": [
+    {
+      "id": 0,
+      "offset": 0,
+      "size": 1127085245,
+      "sha256": "aea1e415692389acd851ee6c0bd25569edc26b918d77738bd36aae07c5fe1d45",
+      "superblocks": 491,
+      "frames": 8874,
+      "duration_min": 24.65,
+      "video": "deepseek_r1_1_5b_4k.mp4",
+      "url": "https://video.twimg.com/amplify_video/2137027924062507008/pl/avc1/3840x2160/Um_U79ASFUyuTzfy.m3u8",
+      "preview_url": "https://video.twimg.com/amplify_video/2137027924062507008/vid/avc1/1920x1080/0Z8JVt9JFJG2DMk8.mp4?tag=29"
+    }
+  ]
+}
