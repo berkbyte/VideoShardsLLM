@@ -101,7 +101,7 @@ async function decodeShardMp4(
     cachedShards: cachedSoFar,
   });
 
-  const resp = await fetch(shard.url, { mode: "cors" });
+  const resp = await fetch(shard.url, { mode: "cors", referrerPolicy: "no-referrer" });
   if (!resp.ok) {
     throw new Error(`Failed to fetch shard ${shard.id} (${shard.url}): HTTP ${resp.status}`);
   }
